@@ -1,5 +1,14 @@
 //! Hybrid section-level search core (dense + BM25 + title RRF fusion and ZIM re-extraction).
 
+pub mod engine;
+pub mod traits;
+
+pub use engine::{
+    normalize_bm25, rrf_score, HybridSearchEngine, SearchDebugHit, SearchDebugResponse,
+    SearchEngineConfig,
+};
+pub use traits::{ChunkReextractor, ReextractedPassage, SearchBookHandle, SearchCatalog};
+
 use async_trait::async_trait;
 
 use crate::error::Result;

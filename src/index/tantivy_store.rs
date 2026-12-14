@@ -314,6 +314,34 @@ impl TantivyBookIndex {
         }
     }
 
+    /// Resolves stored [`ChunkPointer`] metadata for a slice of `chunk_id` keys.
+    pub fn lookup_pointers(
+        &self,
+        chunk_ids: &[u64],
+    ) -> Result<std::collections::HashMap<u64, ChunkPointer>> {
+        let mut out = std::collections::HashMap::with_capacity(chunk_ids.len());
+        if chunk_ids.is_empty() {
+            return Ok(out);
+        }
+        let searcher = self.reader.searcher();
+        let clauses: Vec<(Occur, Box<dyn Query>)> = chunk_ids
+            .iter()
+            .map(|&id| {
+                let term = Term::from_field_u64(self.fields.chunk_id, id);
+                let q: Box<dyn Query> = Box::new(TermQuery::new(term, IndexRecordOption::Basic));
+                (Occur::Should, q)
+            })
+            .collect();
+        let query = BooleanQuery::new(clauses);
+        let top_docs = searcher.search(&query, &TopDocs::with_limit(chunk_ids.len()))?;
+        for (_score, addr) in top_docs {
+            let doc: TantivyDocument = searcher.doc(addr)?;
+            let ptr = self.pointer_from_doc(&doc)?;
+            out.insert(ptr.chunk_id, ptr);
+        }
+        Ok(out)
+    }
+
     /// Decodes a [`ChunkPointer`] from a stored [`TantivyDocument`].
     pub fn pointer_from_doc(&self, doc: &TantivyDocument) -> Result<ChunkPointer> {
         let get_u64 = |field: Field, name: &str| -> Result<u64> {
