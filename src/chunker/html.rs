@@ -24,6 +24,12 @@ fn is_non_article_prefix(raw: &str) -> bool {
         .or_else(|| trimmed.strip_prefix("c/"))
         .or_else(|| trimmed.strip_prefix("a/"))
         .unwrap_or(trimmed);
+    if stripped.eq_ignore_ascii_case("index")
+        || stripped.starts_with("_assets_/")
+        || stripped.starts_with("_res_/")
+    {
+        return true;
+    }
     let Some((prefix, _)) = stripped.split_once(':') else {
         return false;
     };
@@ -64,6 +70,11 @@ pub const MAX_TABLE_ROWS: usize = 20;
 const DROPPED_SECTION_TITLES: &[&str] = &[
     "references",
     "notes",
+    "explanatory notes",
+    "citations",
+    "works cited",
+    "general and cited sources",
+    "footnotes",
     "external links",
     "further reading",
     "see also",
@@ -252,11 +263,13 @@ impl DomSectionWalker {
 
         let tag = el.value().name();
         match tag {
-            "h2" | "h3" | "h4" => {
+            "h2" | "h3" | "h4" | "h5" | "h6" => {
                 let level = match tag {
                     "h2" => 2,
                     "h3" => 3,
-                    _ => 4,
+                    "h4" => 4,
+                    "h5" => 5,
+                    _ => 6,
                 };
                 self.handle_heading(el, level);
             }
@@ -478,7 +491,23 @@ fn should_skip_element(el: ElementRef<'_>) -> bool {
     let tag = el.value().name();
     if matches!(
         tag,
-        "script" | "style" | "noscript" | "template" | "svg" | "figure"
+        "script"
+            | "style"
+            | "noscript"
+            | "template"
+            | "svg"
+            | "figure"
+            | "footer"
+            | "nav"
+            | "header"
+            | "aside"
+            | "menu"
+            | "form"
+            | "button"
+            | "dialog"
+            | "mphantom"
+            | "annotation"
+            | "annotation-xml"
     ) {
         return true;
     }
@@ -487,9 +516,60 @@ fn should_skip_element(el: ElementRef<'_>) -> bool {
         return true;
     }
 
+    if el
+        .value()
+        .attr("aria-hidden")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    {
+        return true;
+    }
+
+    if matches!(
+        el.value().attr("role"),
+        Some(
+            "navigation"
+                | "banner"
+                | "contentinfo"
+                | "complementary"
+                | "search"
+                | "menu"
+                | "menubar"
+                | "toolbar"
+                | "dialog"
+                | "figure"
+        )
+    ) {
+        return true;
+    }
+
     if matches!(
         el.value().attr("id"),
-        Some("toc" | "catlinks" | "siteSub" | "contentSub")
+        Some(
+            "toc"
+                | "catlinks"
+                | "siteSub"
+                | "contentSub"
+                | "footer"
+                | "mw-footer"
+                | "mw-footer-container"
+                | "minerva-footer"
+                | "printfooter"
+                | "footer-info"
+                | "footer-places"
+                | "mw-navigation"
+                | "mw-panel"
+                | "mw-head"
+                | "mw-page-base"
+                | "mw-head-base"
+                | "jump-to-nav"
+                | "mw-jump-link"
+                | "mw-indicators"
+                | "coordinates"
+                | "mw-authority-control"
+                | "mw-normal-catlinks"
+                | "mw-hidden-catlinks"
+                | "mw-category-generated"
+        )
     ) {
         return true;
     }
@@ -503,9 +583,12 @@ fn should_skip_element(el: ElementRef<'_>) -> bool {
             "references",
             "reflist",
             "refbegin",
+            "refcolumns",
+            "mw-cite-backlink",
             "navbox",
             "navbox-inner",
             "navbox-subgroup",
+            "navbox-styles",
             "vertical-navbox",
             "hatnote",
             "mw-editsection",
@@ -517,13 +600,65 @@ fn should_skip_element(el: ElementRef<'_>) -> bool {
             "fmbox",
             "mbox-small",
             "sisterproject",
+            "sistersitebox",
+            "side-box",
+            "sidebar",
+            "sidebar-collapse",
+            "sidebar-nomobile",
+            "subinfobox",
+            "clade",
+            "gallery",
             "noprint",
+            "nomobile",
             "mw-empty-elt",
             "toc",
             "shortdescription",
             "metadata",
             "catlinks",
             "thumb",
+            "footer",
+            "mw-footer",
+            "mw-footer-container",
+            "minerva-footer",
+            "printfooter",
+            "footer-info",
+            "footer-places",
+            "mw-navigation",
+            "mw-panel",
+            "mw-head",
+            "mw-page-base",
+            "mw-head-base",
+            "jump-to-nav",
+            "mw-jump-link",
+            "mw-indicators",
+            "coordinates",
+            "mw-authority-control",
+            "authority-control",
+            "portalbox",
+            "portal-bar",
+            "mw-normal-catlinks",
+            "mw-hidden-catlinks",
+            "mw-category-generated",
+            "vector-header",
+            "vector-main-menu",
+            "vector-page-toolbar",
+            "vector-toc",
+            "vector-page-titlebar",
+            "mw-body-header",
+            "zim-footer",
+            "ext-phonos",
+            "ext-phonos-attribution",
+            "geo-nondefault",
+            "geo-multi-punct",
+            "geo-inline-hidden",
+            "navigation-not-searchable",
+            "cs1-hidden-error",
+            "mw-ext-cite-error",
+            "Z3988",
+            "taxobox-edit-taxonomy",
+            "switcher-label",
+            "mw-kartographer-maplink",
+            "infobox-hiddenrow",
         ],
     ) {
         return true;
@@ -534,11 +669,23 @@ fn should_skip_element(el: ElementRef<'_>) -> bool {
 
 fn is_infobox_table(el: ElementRef<'_>) -> bool {
     has_any_class(el, &["infobox", "infobox_v3"])
-        && !has_any_class(el, &["navbox", "navbox-inner", "navbox-subgroup"])
+        && !has_any_class(
+            el,
+            &[
+                "navbox",
+                "navbox-inner",
+                "navbox-subgroup",
+                "sidebar",
+                "subinfobox",
+            ],
+        )
 }
 
 fn is_layout_or_nav_table(el: ElementRef<'_>) -> bool {
-    if el.value().attr("role") == Some("presentation") {
+    if matches!(
+        el.value().attr("role"),
+        Some("presentation" | "navigation" | "figure")
+    ) {
         return true;
     }
     has_any_class(
@@ -547,7 +694,19 @@ fn is_layout_or_nav_table(el: ElementRef<'_>) -> bool {
             "navbox",
             "navbox-inner",
             "navbox-subgroup",
+            "navbox-columns-table",
             "vertical-navbox",
+            "cisb-table",
+            "sidebar",
+            "sidebar-collapse",
+            "sidebar-nomobile",
+            "subinfobox",
+            "clade",
+            "authority-control",
+            "portalbox",
+            "portal-bar",
+            "sistersitebox",
+            "side-box",
             "metadata",
             "toc",
             "ambox",
@@ -563,9 +722,22 @@ fn is_layout_or_nav_table(el: ElementRef<'_>) -> bool {
 fn extract_infobox_section(article_title: &str, table: ElementRef<'_>) -> Option<ParsedSection> {
     let mut lines = Vec::new();
     let mut infobox_title = String::new();
+    let is_biota = has_class(table, "biota");
+
+    if let Ok(cap_sel) = Selector::parse("caption.infobox-title") {
+        if let Some(cap) = table.select(&cap_sel).next() {
+            let text = clean_cell_text(cap);
+            if !text.is_empty() {
+                infobox_title = text;
+            }
+        }
+    }
 
     let tr_sel = Selector::parse("tr").ok()?;
     for tr in table.select(&tr_sel) {
+        if should_skip_element(tr) {
+            continue;
+        }
         if let Some(parent_tbl) = nearest_ancestor_table(tr) {
             if parent_tbl.id() != table.id() && !has_class(parent_tbl, "infobox-subbox") {
                 continue;
@@ -574,7 +746,7 @@ fn extract_infobox_section(article_title: &str, table: ElementRef<'_>) -> Option
         let cells: Vec<ElementRef<'_>> = tr
             .children()
             .filter_map(ElementRef::wrap)
-            .filter(|c| matches!(c.value().name(), "th" | "td"))
+            .filter(|c| matches!(c.value().name(), "th" | "td") && !should_skip_element(*c))
             .collect();
 
         if cells.is_empty() {
@@ -594,12 +766,19 @@ fn extract_infobox_section(article_title: &str, table: ElementRef<'_>) -> Option
                 infobox_title = text;
             } else if has_class(cell, "infobox-header") {
                 lines.push(format!("[{text}]"));
+            } else if has_any_class(cell, &["infobox-subheader", "infobox-full-data"]) {
+                lines.push(text);
             }
             continue;
         }
 
-        if cells.len() >= 2 && cells[0].value().name() == "th" {
-            let key = clean_cell_text(cells[0]);
+        if cells.len() >= 2 {
+            let first_is_th = cells[0].value().name() == "th";
+            let raw_key = clean_cell_text(cells[0]);
+            if !first_is_th && !is_biota && !raw_key.ends_with(':') {
+                continue;
+            }
+            let key = raw_key.trim_end_matches(':').trim();
             let value = cells[1..]
                 .iter()
                 .map(|c| clean_cell_text(*c))
@@ -791,8 +970,9 @@ fn collect_text_recursive(el: ElementRef<'_>, out: &mut String, br_sep: &str) {
 }
 
 fn normalize_whitespace(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for word in raw.split_whitespace() {
+    let cleaned = raw.replace(['\u{feff}', '\u{200b}'], "");
+    let mut out = String::with_capacity(cleaned.len());
+    for word in cleaned.split_whitespace() {
         if !out.is_empty() {
             out.push(' ');
         }

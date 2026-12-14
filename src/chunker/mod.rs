@@ -493,6 +493,8 @@ mod tests {
             ("C/Category:100_(number)", "Category:100 (number)"),
             ("A/category:Physics", ""),
             ("/Special:Search", "Special:Search"),
+            ("C/index", "Main Page"),
+            ("C/_assets_/mathml_doc", ""),
             ("Wikipedia:About", "Wikipedia:About"),
             ("Project:Sandbox", "Project:Sandbox"),
             ("Help:Contents", "Help:Contents"),
@@ -539,5 +541,85 @@ mod tests {
         assert!(!chunk_article(1, 11, "Portal:Science", html)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn test_excludes_footers_nav_chrome_galleries_and_keeps_biota_infobox_and_h5() {
+        let lead_p = long_paragraph("leadbody", 55);
+        let h5_p = long_paragraph("subtopic", 110);
+        let html = format!(
+            r##"<!DOCTYPE html>
+            <html><body>
+              <header class="mw-body-header vector-page-titlebar"><h1>Biota Sample</h1></header>
+              <nav role="navigation"><a href="/home">Site Nav</a></nav>
+              <aside role="complementary">Sidebar promo</aside>
+              <div class="mw-parser-output">
+                <table class="infobox biota">
+                  <caption class="infobox-title">Gray Wolf</caption>
+                  <tbody>
+                    <tr><td class="infobox-subheader">Subheader: Canis lupus</td></tr>
+                    <tr><td>Kingdom:</td><td>Animalia</td></tr>
+                    <tr><td>Phylum:</td><td>Chordata</td></tr>
+                    <tr><td colspan="2" class="infobox-full-data">Native to Eurasia and North America</td></tr>
+                  </tbody>
+                </table>
+                <table class="sidebar" role="navigation"><tr><td>Sidebar chrome link</td></tr></table>
+                <table class="clade"><tr><td>Cladogram noise</td></tr></table>
+                <p>{lead_p}<span class="ext-phonos">ⓘ</span><span class="geo-nondefault">1.23; 4.56</span></p>
+                <ul class="gallery mw-gallery-packed"><li>Gallery caption noise</li></ul>
+                <div class="sistersitebox">Wikimedia Commons has media</div>
+                <div class="portal-bar" role="navigation">Portal bar noise</div>
+                <div class="authority-control" role="navigation">VIAF 12345</div>
+                <h5>Detailed morphology</h5>
+                <p>{h5_p}</p>
+                <table class="wikitable"><tr><th>Trait</th><th>Value</th></tr><tr><td>Coat</td><td>Gray</td></tr></table>
+                <h2 id="Explanatory_notes">Explanatory notes</h2>
+                <p>Dropped explanatory note text.</p>
+                <div class="printfooter">Retrieved from offline archive</div>
+              </div>
+              <footer class="zim-footer" role="contentinfo">CC BY-SA 4.0 footer text</footer>
+            </body></html>"##
+        );
+
+        let chunks = chunk_article(1, 77, "Biota Sample", &html).unwrap();
+        let combined: String = chunks
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(combined.contains("Kingdom: Animalia"));
+        assert!(combined.contains("Phylum: Chordata"));
+        assert!(combined.contains("Subheader: Canis lupus"));
+        assert!(combined.contains("Native to Eurasia and North America"));
+        assert!(combined.contains("subtopic_0"));
+        assert!(combined.contains("Coat | Gray"));
+        assert!(chunks
+            .iter()
+            .any(|c| c.section_title == "Detailed morphology"));
+        assert!(chunks
+            .iter()
+            .any(|c| c.section_title == "Infobox: Gray Wolf"));
+
+        for noise in [
+            "Site Nav",
+            "Sidebar promo",
+            "Sidebar chrome link",
+            "Cladogram noise",
+            "Gallery caption noise",
+            "Wikimedia Commons has media",
+            "Portal bar noise",
+            "VIAF 12345",
+            "Dropped explanatory note text",
+            "Retrieved from offline archive",
+            "CC BY-SA 4.0 footer text",
+            "ⓘ",
+            "1.23; 4.56",
+        ] {
+            assert!(
+                !combined.contains(noise),
+                "noise leaked into chunks: {noise}"
+            );
+        }
     }
 }
