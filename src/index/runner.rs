@@ -149,7 +149,7 @@ impl Default for JobRunnerOptions {
             base_backoff_ms: 250,
             quantization: VectorQuantization::I8,
             normalization: NormalizationKind::L2,
-            not_found_threshold: 0.35,
+            not_found_threshold: 0.71,
             confirm_cost: false,
             max_cost_usd: None,
             reindex: false,

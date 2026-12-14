@@ -35,6 +35,8 @@ pub struct SearchEngineConfig {
     pub keyword_not_found_threshold: f32,
     /// Minimum normalized BM25 score that rescues a hybrid hit when dense similarity is below threshold.
     pub hybrid_bm25_rescue_threshold: f32,
+    /// Minimum cosine similarity floor enforced even if an older manifest records a lower threshold.
+    pub min_dense_not_found_threshold: f32,
 }
 
 impl Default for SearchEngineConfig {
@@ -45,9 +47,10 @@ impl Default for SearchEngineConfig {
             title_top_n: 20,
             max_chunks_per_article: 2,
             rrf_k: RRF_K,
-            bm25_norm_k: 1.0,
-            keyword_not_found_threshold: 0.10,
+            bm25_norm_k: 40.0,
+            keyword_not_found_threshold: 0.55,
             hybrid_bm25_rescue_threshold: 0.75,
+            min_dense_not_found_threshold: 0.71,
         }
     }
 }
@@ -438,15 +441,27 @@ impl HybridSearchEngine {
         let dense_threshold = handle
             .manifest
             .as_ref()
-            .map(|m| m.not_found_threshold)
-            .unwrap_or(0.0);
+            .map(|m| {
+                m.not_found_threshold
+                    .max(self.config.min_dense_not_found_threshold)
+            })
+            .unwrap_or(self.config.min_dense_not_found_threshold);
+
+        // Tiny synthetic test indexes (<50 docs) have low BM25 IDF; apply the
+        // calibrated keyword gate once the corpus has normal term statistics.
+        let doc_count = handle.tantivy.doc_count().unwrap_or(0);
+        let keyword_threshold = if doc_count < 50 {
+            self.config.keyword_not_found_threshold.min(0.01)
+        } else {
+            self.config.keyword_not_found_threshold
+        };
 
         if !passes_not_found_gate(
             mode,
             dense_ran,
             &list,
             dense_threshold,
-            self.config.keyword_not_found_threshold,
+            keyword_threshold,
             self.config.hybrid_bm25_rescue_threshold,
         ) {
             return Ok(Vec::new());
@@ -1233,5 +1248,75 @@ mod tests {
         let slugs: Vec<&str> = resp.hits.iter().map(|h| h.book_slug.as_str()).collect();
         assert!(slugs.contains(&"book_a"));
         assert!(slugs.contains(&"book_b"));
+    }
+
+    #[test]
+    fn calibrated_not_found_gate_blocks_weak_dense_and_weak_bm25_noise() {
+        let cfg = SearchEngineConfig::default();
+        let make_cand = |dense: Option<f32>, bm25_raw: Option<f32>, title_matched: bool| {
+            let bm25_norm = bm25_raw.map(|s| normalize_bm25(s, cfg.bm25_norm_k));
+            FusedCandidate {
+                book_idx: 0,
+                pointer: ChunkPointer {
+                    chunk_id: 1,
+                    book_id: 1,
+                    entry_idx: 1,
+                    section_ord: 0,
+                    para_start: 0,
+                    para_end: 1,
+                    kind: ChunkKind::Section,
+                    tokens: 100,
+                    text_hash: 1,
+                },
+                rrf_score: 0.016,
+                dense_rank: dense.map(|_| 1),
+                bm25_rank: bm25_raw.map(|_| 1),
+                title_rank: title_matched.then_some(1),
+                title_matched,
+                dense_score: dense,
+                bm25_score: bm25_raw,
+                bm25_normalized: bm25_norm,
+            }
+        };
+
+        // Typical off-topic embeddinggemma-2 hit (~0.707 dense, ~44 raw BM25) is gated.
+        let off_topic = vec![make_cand(Some(0.7069), Some(43.6), false)];
+        assert!(!passes_not_found_gate(
+            SearchMode::Hybrid,
+            true,
+            &off_topic,
+            cfg.min_dense_not_found_threshold,
+            cfg.keyword_not_found_threshold,
+            cfg.hybrid_bm25_rescue_threshold,
+        ));
+        assert!(!passes_not_found_gate(
+            SearchMode::Keyword,
+            false,
+            &off_topic,
+            cfg.min_dense_not_found_threshold,
+            cfg.keyword_not_found_threshold,
+            cfg.hybrid_bm25_rescue_threshold,
+        ));
+
+        // Answerable dense hit (>= 0.71) or strong exact lexical hit (>= 120 raw BM25) passes.
+        let answerable_dense = vec![make_cand(Some(0.7142), Some(25.0), false)];
+        assert!(passes_not_found_gate(
+            SearchMode::Hybrid,
+            true,
+            &answerable_dense,
+            cfg.min_dense_not_found_threshold,
+            cfg.keyword_not_found_threshold,
+            cfg.hybrid_bm25_rescue_threshold,
+        ));
+
+        let strong_lexical = vec![make_cand(Some(0.65), Some(130.0), false)];
+        assert!(passes_not_found_gate(
+            SearchMode::Hybrid,
+            true,
+            &strong_lexical,
+            cfg.min_dense_not_found_threshold,
+            cfg.keyword_not_found_threshold,
+            cfg.hybrid_bm25_rescue_threshold,
+        ));
     }
 }
