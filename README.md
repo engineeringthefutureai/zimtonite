@@ -48,6 +48,46 @@ flowchart LR
 - **M2:** Full English Wikipedia indexing run, incremental/durable job verification, and 16 GB serving RAM validation.
 - **M3:** Search latency verification (`p95 < 300 ms` excluding embedding call), MCP server hardening, and release polish.
 
+## Docker
+
+Build and push an image from the multi-stage [Dockerfile](Dockerfile) (uses `.dockerignore` to exclude `zims/`, `target/`, and `.env`):
+
+```bash
+# Local build
+docker build -t zimtonite:latest .
+
+# Build and push to a container registry (single arch or multi-arch)
+docker build -t ghcr.io/<org>/zimtonite:latest .
+docker push ghcr.io/<org>/zimtonite:latest
+
+# Optional multi-arch build & push
+docker buildx build --platform linux/amd64,linux/arm64 \
+  -t ghcr.io/<org>/zimtonite:latest --push .
+```
+
+Run the server against a persistent `/data` volume (containing `zims/`, `indexes/`, and `zimtonite.db`):
+
+```bash
+docker run -d --name zimtonite \
+  -p 8080:8080 \
+  -v /path/to/data:/data \
+  -e ZIMTONITE_EMBED_BASE_URL=http://host.docker.internal:11434/v1 \
+  -e ZIMTONITE_EMBED_MODEL=embeddinggemma-2:latest \
+  -e ZIMTONITE_EMBED_DIMENSIONS=256 \
+  -e ZIMTONITE_ADMIN_PASSWORD=change-me \
+  ghcr.io/<org>/zimtonite:latest
+```
+
+Run headless indexing or evaluation with the same image:
+
+```bash
+docker run --rm -v /path/to/data:/data ghcr.io/<org>/zimtonite:latest \
+  index <book> --provider default-openai
+
+docker run --rm -v /path/to/data:/data ghcr.io/<org>/zimtonite:latest \
+  eval --questions /usr/local/share/zimtonite/eval/benchmark_en_100.json --mode hybrid
+```
+
 ## License
 
 Licensed under the [MIT License](LICENSE).
