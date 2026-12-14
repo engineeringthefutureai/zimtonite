@@ -1,5 +1,7 @@
 //! HTML DOM parsing, noise stripping, section splitting, and table/infobox flattening.
 
+use std::sync::OnceLock;
+
 use scraper::{ElementRef, Html, Node, Selector};
 
 use crate::types::ChunkKind;
@@ -113,6 +115,25 @@ pub fn estimate_tokens(text: &str) -> u16 {
     word_est.max(char_est).min(usize::from(u16::MAX)) as u16
 }
 
+fn cached_selector<'a>(slot: &'a OnceLock<Selector>, pattern: &str) -> Option<&'a Selector> {
+    if let Some(sel) = slot.get() {
+        return Some(sel);
+    }
+    let parsed = Selector::parse(pattern).ok()?;
+    let _ = slot.set(parsed);
+    slot.get()
+}
+
+fn contains_ascii_case(haystack: &str, needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
 /// Returns `true` if the HTML is a redirect stub using `<meta http-equiv="refresh">`.
 pub fn is_redirect_stub(html: &str) -> bool {
     extract_meta_refresh_target(html).is_some()
@@ -120,9 +141,17 @@ pub fn is_redirect_stub(html: &str) -> bool {
 
 /// Extracts the target URL from a `<meta http-equiv="refresh" content="0;URL='...'">` tag.
 pub fn extract_meta_refresh_target(html: &str) -> Option<String> {
+    if !contains_ascii_case(html, b"http-equiv") {
+        return None;
+    }
     let doc = Html::parse_document(html);
-    let sel = Selector::parse("meta[http-equiv]").ok()?;
-    for el in doc.select(&sel) {
+    extract_meta_refresh_target_doc(&doc)
+}
+
+fn extract_meta_refresh_target_doc(doc: &Html) -> Option<String> {
+    static META_SEL: OnceLock<Selector> = OnceLock::new();
+    let sel = cached_selector(&META_SEL, "meta[http-equiv]")?;
+    for el in doc.select(sel) {
         let Some(equiv) = el.value().attr("http-equiv") else {
             continue;
         };
@@ -150,16 +179,25 @@ pub fn is_disambiguation_page(title: &str, html: &str) -> bool {
     if title.to_ascii_lowercase().contains("(disambiguation)") {
         return true;
     }
-
     let doc = Html::parse_document(html);
-    if let Ok(sel) = Selector::parse("#disambigbox, .dmbox, .disambiguation, #disambig") {
-        if doc.select(&sel).next().is_some() {
+    is_disambiguation_doc(&doc)
+}
+
+fn is_disambiguation_doc(doc: &Html) -> bool {
+    static DISAMBIG_SEL: OnceLock<Selector> = OnceLock::new();
+    static P_SEL: OnceLock<Selector> = OnceLock::new();
+
+    if let Some(sel) = cached_selector(
+        &DISAMBIG_SEL,
+        "#disambigbox, .dmbox, .disambiguation, #disambig",
+    ) {
+        if doc.select(sel).next().is_some() {
             return true;
         }
     }
 
-    if let Ok(sel) = Selector::parse("p") {
-        for p in doc.select(&sel).take(3) {
+    if let Some(sel) = cached_selector(&P_SEL, "p") {
+        for p in doc.select(sel).take(3) {
             let text = clean_element_text(p).to_ascii_lowercase();
             if text.contains("may refer to:")
                 || text.contains("may also refer to:")
@@ -175,11 +213,18 @@ pub fn is_disambiguation_page(title: &str, html: &str) -> bool {
 
 /// Parses article HTML into merged, non-empty sections in deterministic order.
 pub fn parse_and_merge_sections(title: &str, html: &str) -> Vec<ParsedSection> {
-    if is_redirect_stub(html) || is_disambiguation_page(title, html) {
+    if title.to_ascii_lowercase().contains("(disambiguation)") {
         return Vec::new();
     }
 
     let doc = Html::parse_document(html);
+    if contains_ascii_case(html, b"http-equiv") && extract_meta_refresh_target_doc(&doc).is_some() {
+        return Vec::new();
+    }
+    if is_disambiguation_doc(&doc) {
+        return Vec::new();
+    }
+
     let root = find_content_root(&doc);
 
     let mut walker = DomSectionWalker {
@@ -203,18 +248,23 @@ pub fn parse_and_merge_sections(title: &str, html: &str) -> Vec<ParsedSection> {
 }
 
 fn find_content_root(doc: &Html) -> Option<ElementRef<'_>> {
-    for selector_str in [
-        "div.mw-parser-output",
-        "#mw-content-text",
-        "main#content",
-        "main",
-        "article",
-        "body",
-    ] {
-        if let Ok(sel) = Selector::parse(selector_str) {
-            if let Some(el) = doc.select(&sel).next() {
-                return Some(el);
-            }
+    static ROOT_SELS: OnceLock<Vec<Selector>> = OnceLock::new();
+    let sels = ROOT_SELS.get_or_init(|| {
+        [
+            "div.mw-parser-output",
+            "#mw-content-text",
+            "main#content",
+            "main",
+            "article",
+            "body",
+        ]
+        .into_iter()
+        .filter_map(|s| Selector::parse(s).ok())
+        .collect()
+    });
+    for sel in sels {
+        if let Some(el) = doc.select(sel).next() {
+            return Some(el);
         }
     }
     Some(doc.root_element())
@@ -438,6 +488,7 @@ fn is_dropped_section_title(title: &str) -> bool {
 }
 
 fn extract_heading_anchor(el: ElementRef<'_>, heading_text: &str) -> Option<String> {
+    static ANCHOR_SEL: OnceLock<Selector> = OnceLock::new();
     if let Some(id) = el.value().attr("id") {
         let trimmed = id.trim();
         if !trimmed.is_empty() {
@@ -445,8 +496,8 @@ fn extract_heading_anchor(el: ElementRef<'_>, heading_text: &str) -> Option<Stri
         }
     }
 
-    if let Ok(sel) = Selector::parse(".mw-headline[id], span[id]") {
-        for span in el.select(&sel) {
+    if let Some(sel) = cached_selector(&ANCHOR_SEL, ".mw-headline[id], span[id]") {
+        for span in el.select(sel) {
             if let Some(id) = span.value().attr("id") {
                 let trimmed = id.trim();
                 if !trimmed.is_empty() {
@@ -475,13 +526,29 @@ fn is_hidden_inline(el: ElementRef<'_>) -> bool {
         return true;
     }
     if let Some(style) = el.value().attr("style") {
-        let compact: String = style
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect::<String>()
-            .to_ascii_lowercase();
-        if compact.contains("display:none") {
-            return true;
+        if contains_ascii_case(style, b"display") {
+            let mut target = b"display:none".iter().copied();
+            let mut cur = target.next();
+            for b in style.bytes().filter(|b| !b.is_ascii_whitespace()) {
+                match cur {
+                    Some(expected) if b.to_ascii_lowercase() == expected => {
+                        cur = target.next();
+                        if cur.is_none() {
+                            return true;
+                        }
+                    }
+                    _ => {
+                        target = b"display:none".iter().copied();
+                        let first = target.next();
+                        if first.is_some_and(|e| b.to_ascii_lowercase() == e) {
+                            cur = target.next();
+                        } else {
+                            target = b"display:none".iter().copied();
+                            cur = target.next();
+                        }
+                    }
+                }
+            }
         }
     }
     false
@@ -720,12 +787,15 @@ fn is_layout_or_nav_table(el: ElementRef<'_>) -> bool {
 }
 
 fn extract_infobox_section(article_title: &str, table: ElementRef<'_>) -> Option<ParsedSection> {
+    static CAP_SEL: OnceLock<Selector> = OnceLock::new();
+    static TR_SEL: OnceLock<Selector> = OnceLock::new();
+
     let mut lines = Vec::new();
     let mut infobox_title = String::new();
     let is_biota = has_class(table, "biota");
 
-    if let Ok(cap_sel) = Selector::parse("caption.infobox-title") {
-        if let Some(cap) = table.select(&cap_sel).next() {
+    if let Some(cap_sel) = cached_selector(&CAP_SEL, "caption.infobox-title") {
+        if let Some(cap) = table.select(cap_sel).next() {
             let text = clean_cell_text(cap);
             if !text.is_empty() {
                 infobox_title = text;
@@ -733,8 +803,8 @@ fn extract_infobox_section(article_title: &str, table: ElementRef<'_>) -> Option
         }
     }
 
-    let tr_sel = Selector::parse("tr").ok()?;
-    for tr in table.select(&tr_sel) {
+    let tr_sel = cached_selector(&TR_SEL, "tr")?;
+    for tr in table.select(tr_sel) {
         if should_skip_element(tr) {
             continue;
         }
@@ -827,9 +897,12 @@ fn extract_data_table_section(
     parent_anchor: Option<String>,
     breadcrumbs: Vec<String>,
 ) -> Option<ParsedSection> {
-    let tr_sel = Selector::parse("tr").ok()?;
+    static TR_SEL: OnceLock<Selector> = OnceLock::new();
+    static CAP_SEL: OnceLock<Selector> = OnceLock::new();
+
+    let tr_sel = cached_selector(&TR_SEL, "tr")?;
     let direct_rows: Vec<ElementRef<'_>> = table
-        .select(&tr_sel)
+        .select(tr_sel)
         .filter(|tr| nearest_ancestor_table(*tr).map(|t| t.id()) == Some(table.id()))
         .collect();
 
@@ -838,8 +911,8 @@ fn extract_data_table_section(
     }
 
     let mut lines = Vec::new();
-    if let Ok(cap_sel) = Selector::parse("caption") {
-        if let Some(cap) = table.select(&cap_sel).next() {
+    if let Some(cap_sel) = cached_selector(&CAP_SEL, "caption") {
+        if let Some(cap) = table.select(cap_sel).next() {
             let cap_text = clean_cell_text(cap);
             if !cap_text.is_empty() {
                 lines.push(cap_text);

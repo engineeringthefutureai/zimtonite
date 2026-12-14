@@ -2,6 +2,7 @@
 //! embedding providers, indexing jobs, hybrid search, Web UI, MCP, and eval.
 
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -9,12 +10,14 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::Utc;
+use lru::LruCache;
 use tokio::sync::{broadcast, Mutex, RwLock};
 use uuid::Uuid;
 
 use crate::chunker::{
-    chunk_article, estimate_tokens, html::parse_and_merge_sections, is_non_article_namespace,
-    reextract_chunk,
+    chunk_article, estimate_tokens,
+    html::{parse_and_merge_sections, ParsedSection},
+    is_non_article_namespace, reextract_from_sections,
 };
 use crate::config::Config;
 use crate::db::{Database, McpTokenRecord as DbMcpTokenRecord, NewBook};
@@ -325,16 +328,45 @@ impl EmbedderFactory for HttpEmbedderFactory {
     }
 }
 
-/// [`ChunkReextractor`] adapter re-extracting passages from cached ZIM archives.
+const REEXTRACT_SECTION_CACHE_CAP: NonZeroUsize = NonZeroUsize::new(128).unwrap();
+
+#[derive(Clone)]
+struct CachedParsedArticle {
+    title: String,
+    full_url: String,
+    sections: Arc<Vec<ParsedSection>>,
+}
+
+/// [`ChunkReextractor`] adapter re-extracting passages from cached ZIM archives
+/// with a volatile in-memory LRU cache of parsed article sections.
 #[derive(Clone)]
 pub struct ZimChunkReextractor {
     archives: ArchiveCache,
+    section_cache: Arc<std::sync::Mutex<LruCache<(String, u32), CachedParsedArticle>>>,
 }
 
 impl ZimChunkReextractor {
     /// Creates a new [`ZimChunkReextractor`].
     pub fn new(archives: ArchiveCache) -> Self {
-        Self { archives }
+        Self {
+            archives,
+            section_cache: Arc::new(std::sync::Mutex::new(LruCache::new(
+                REEXTRACT_SECTION_CACHE_CAP,
+            ))),
+        }
+    }
+
+    fn get_cached(&self, key: &(String, u32)) -> Option<CachedParsedArticle> {
+        self.section_cache
+            .lock()
+            .ok()
+            .and_then(|mut cache| cache.get(key).cloned())
+    }
+
+    fn put_cached(&self, key: (String, u32), value: CachedParsedArticle) {
+        if let Ok(mut cache) = self.section_cache.lock() {
+            cache.put(key, value);
+        }
     }
 }
 
@@ -345,9 +377,22 @@ impl ChunkReextractor for ZimChunkReextractor {
         book: &BookRecord,
         pointer: &ChunkPointer,
     ) -> Result<ReextractedPassage> {
-        let archive = self.archives.get_or_open(book).await?;
         let book_slug = book.slug.clone();
         let ptr = *pointer;
+        let cache_key = (book.uuid.clone(), ptr.entry_idx);
+
+        if let Some(cached) = self.get_cached(&cache_key) {
+            return build_reextracted_passage(
+                &book_slug,
+                &cached.full_url,
+                &ptr,
+                &cached.title,
+                &cached.sections,
+            );
+        }
+
+        let archive = self.archives.get_or_open(book).await?;
+        let reextractor = self.clone();
 
         tokio::task::spawn_blocking(move || {
             let entry = archive.get_entry_by_idx(ptr.entry_idx)?.ok_or_else(|| {
@@ -361,23 +406,42 @@ impl ChunkReextractor for ZimChunkReextractor {
             } else {
                 entry.url.replace('_', " ")
             };
+            let full_url = entry.full_url();
             let html = String::from_utf8_lossy(&entry.data);
-            let extracted = reextract_chunk(&ptr, &title, &html)?;
-            let url = build_content_url(&book_slug, &entry.full_url(), extracted.anchor.as_deref());
-            let snippet = truncate_snippet(&extracted.text, MAX_SNIPPET_CHARS);
-
-            Ok(ReextractedPassage {
-                title: extracted.title,
-                section: extracted.section_title,
-                breadcrumb: extracted.breadcrumbs,
-                snippet,
-                url,
-                raw_text: extracted.text,
-            })
+            let sections = Arc::new(parse_and_merge_sections(&title, &html));
+            reextractor.put_cached(
+                cache_key,
+                CachedParsedArticle {
+                    title: title.clone(),
+                    full_url: full_url.clone(),
+                    sections: Arc::clone(&sections),
+                },
+            );
+            build_reextracted_passage(&book_slug, &full_url, &ptr, &title, &sections)
         })
         .await
         .map_err(|err| ZimtoniteError::Internal(format!("reextract task failed: {err}")))?
     }
+}
+
+fn build_reextracted_passage(
+    book_slug: &str,
+    full_url: &str,
+    pointer: &ChunkPointer,
+    title: &str,
+    sections: &[ParsedSection],
+) -> Result<ReextractedPassage> {
+    let extracted = reextract_from_sections(pointer, title, sections)?;
+    let url = build_content_url(book_slug, full_url, extracted.anchor.as_deref());
+    let snippet = truncate_snippet(&extracted.text, MAX_SNIPPET_CHARS);
+    Ok(ReextractedPassage {
+        title: extracted.title,
+        section: extracted.section_title,
+        breadcrumb: extracted.breadcrumbs,
+        snippet,
+        url,
+        raw_text: extracted.text,
+    })
 }
 
 /// [`SearchCatalog`] adapter resolving searchable books and cached index handles.

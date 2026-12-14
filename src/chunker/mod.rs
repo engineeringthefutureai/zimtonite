@@ -199,6 +199,16 @@ pub fn chunk_article(
 /// and verifies its `text_hash`.
 pub fn reextract_chunk(pointer: &ChunkPointer, title: &str, html: &str) -> Result<ExtractedChunk> {
     let sections = html::parse_and_merge_sections(title, html);
+    reextract_from_sections(pointer, title, &sections)
+}
+
+/// Re-extracts a single chunk from already-parsed deterministic sections and
+/// verifies its `text_hash`.
+pub fn reextract_from_sections(
+    pointer: &ChunkPointer,
+    title: &str,
+    sections: &[html::ParsedSection],
+) -> Result<ExtractedChunk> {
     let section = sections
         .get(usize::from(pointer.section_ord))
         .ok_or_else(|| {
