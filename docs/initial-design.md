@@ -79,10 +79,10 @@ Indexing runs as a durable background job per book, with named stages, checkpoin
 
 ## Chunking and the pointer-only index
 
-The unit of retrieval is a section, packed to 300–500 tokens at paragraph boundaries. The index stores only where each chunk lives in the ZIM, and chunk text is re-extracted when a result is shown.
+The unit of retrieval is a section, packed to 300–500 tokens at paragraph boundaries. The index stores only where each chunk lives in the ZIM, and chunk text is re-extracted when a result is shown. See [docs/content-preprocessing.md](content-preprocessing.md) for the full namespace, DOM-cleaning, and infobox/table rules.
 
-1. Walk the ZIM's article entries. Record redirects as title aliases and skip disambiguation pages.
-2. Parse the HTML and drop references, citation markers, navboxes, hatnotes and edit links.
+1. Walk the ZIM's article entries. Skip `Category:`, talk, and MediaWiki utility/maintenance pages (`Template:`, `Help:`, `Wikipedia:`, `Special:`, `File:`, etc.) and `C/index`/`_assets_/` before cluster decompression while keeping `Portal:` pages and colon-containing article titles. Record redirects as title aliases and skip disambiguation pages.
+2. Parse the HTML once and drop footers, navigation landmarks (`<nav>`, `<footer>`, `<aside>`, `<header>`), sidebars, cladograms, galleries, authority-control blocks, coordinate duplicates, references, citation markers, navboxes, hatnotes, and edit links.
 3. Split on h2/h3/h4. Text before the first heading becomes the "Introduction" section.
 4. Merge sections under 100 tokens into the next sibling. Split sections over 500 tokens at paragraph boundaries, overlapping by one paragraph.
 5. Turn each infobox into its own chunk of `key: value` lines. That is where the dates, figures and office holders live.

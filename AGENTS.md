@@ -7,6 +7,7 @@ Engineering guide and architectural invariants for AI coding agents and contribu
 Zimtonite is a single-binary Rust server for serving ZIM archives with section-level hybrid (semantic + keyword) search, a unified reader/admin Web UI, a JSON API, and an MCP server.
 
 - **Primary architecture spec:** [docs/initial-design.md](docs/initial-design.md)
+- **Content preprocessing spec:** [docs/content-preprocessing.md](docs/content-preprocessing.md)
 - **UI design system & mockups:** [docs/mockups/README.md](docs/mockups/README.md) and [docs/mockups/design-system.md](docs/mockups/design-system.md)
 - **Repository overview:** [README.md](README.md)
 - **License:** [LICENSE](LICENSE) (MIT)
