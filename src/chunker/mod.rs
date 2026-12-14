@@ -11,8 +11,8 @@ use crate::types::{ChunkKind, ChunkPointer, ExtractedChunk};
 use crate::zim::{DirEntryLocation, ZimArchive};
 
 pub use html::{
-    estimate_tokens, extract_meta_refresh_target, is_disambiguation_page, is_redirect_stub,
-    MAX_CHUNK_TOKENS, MAX_TABLE_ROWS, MIN_SECTION_TOKENS,
+    estimate_tokens, extract_meta_refresh_target, is_disambiguation_page, is_non_article_namespace,
+    is_redirect_stub, MAX_CHUNK_TOKENS, MAX_TABLE_ROWS, MIN_SECTION_TOKENS,
 };
 
 /// Computes the deterministic 64-bit XXH64 hash of normalized chunk text.
@@ -106,6 +106,9 @@ pub fn chunk_article(
     title: &str,
     html: &str,
 ) -> Result<Vec<ExtractedChunk>> {
+    if is_non_article_namespace("", title) {
+        return Ok(Vec::new());
+    }
     let sections = html::parse_and_merge_sections(title, html);
     let mut chunks = Vec::new();
     let article_title = title.trim().to_string();
@@ -482,5 +485,59 @@ mod tests {
         let stub_html = std::str::from_utf8(&stub.data).unwrap();
         let stub_chunks = chunk_article(1, stub.entry_idx, &stub.title, stub_html).unwrap();
         assert!(stub_chunks.is_empty());
+    }
+
+    #[test]
+    fn test_skips_category_and_utility_namespaces_but_keeps_portals_and_colon_titles() {
+        for (url, title) in [
+            ("C/Category:100_(number)", "Category:100 (number)"),
+            ("A/category:Physics", ""),
+            ("/Special:Search", "Special:Search"),
+            ("Wikipedia:About", "Wikipedia:About"),
+            ("Project:Sandbox", "Project:Sandbox"),
+            ("Help:Contents", "Help:Contents"),
+            ("Template:Infobox", "Template:Infobox"),
+            ("File:Example.png", "File:Example.png"),
+            ("Image:Photo.jpg", "Image:Photo.jpg"),
+            ("Media:Clip.ogg", "Media:Clip.ogg"),
+            ("MediaWiki:Common.css", "MediaWiki:Common.css"),
+            ("Module:Citation", "Module:Citation"),
+            ("Draft:Article", "Draft:Article"),
+            ("TimedText:Sample.srt", "TimedText:Sample.srt"),
+            ("Topic:123", "Topic:123"),
+            ("User:Example", "User:Example"),
+            ("Talk:Airship", "Talk:Airship"),
+            ("Gadget:NavPopups", "Gadget:NavPopups"),
+            ("Gadget_definition:NavPopups", "Gadget definition:NavPopups"),
+            ("Category_talk:Biology", "Category talk:Biology"),
+            ("Portal_talk:History", "Portal talk:History"),
+        ] {
+            assert!(
+                is_non_article_namespace(url, title),
+                "expected skip for url={url:?} title={title:?}"
+            );
+        }
+
+        for (url, title) in [
+            ("C/Portal:History", "Portal:History"),
+            ("Portal:Science", "Portal:Science"),
+            ("Star_Wars:_Episode_IV", "Star Wars: Episode IV"),
+            ("2001:_A_Space_Odyssey", "2001: A Space Odyssey"),
+            ("ISO_8601:2004", "ISO 8601:2004"),
+            ("Airship", "Airship"),
+        ] {
+            assert!(
+                !is_non_article_namespace(url, title),
+                "expected keep for url={url:?} title={title:?}"
+            );
+        }
+
+        let html = "<html><body><p>Some substantial body paragraph explaining a broad topic in detail with plenty of words.</p></body></html>";
+        assert!(chunk_article(1, 10, "Category:100 (number)", html)
+            .unwrap()
+            .is_empty());
+        assert!(!chunk_article(1, 11, "Portal:Science", html)
+            .unwrap()
+            .is_empty());
     }
 }

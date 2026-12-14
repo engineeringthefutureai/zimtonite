@@ -10,6 +10,53 @@ pub const MAX_CHUNK_TOKENS: usize = 500;
 /// Minimum tokens for a body section before merging forward into the next sibling section.
 pub const MIN_SECTION_TOKENS: usize = 100;
 
+/// Returns `true` for MediaWiki/ZIM utility, maintenance, and category namespaces
+/// (while preserving `Portal:` pages and regular article titles containing colons).
+pub fn is_non_article_namespace(url: &str, title: &str) -> bool {
+    is_non_article_prefix(url) || is_non_article_prefix(title)
+}
+
+fn is_non_article_prefix(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_start_matches('/');
+    let stripped = trimmed
+        .strip_prefix("C/")
+        .or_else(|| trimmed.strip_prefix("A/"))
+        .or_else(|| trimmed.strip_prefix("c/"))
+        .or_else(|| trimmed.strip_prefix("a/"))
+        .unwrap_or(trimmed);
+    let Some((prefix, _)) = stripped.split_once(':') else {
+        return false;
+    };
+    let lower = prefix.trim().to_ascii_lowercase();
+    if lower == "portal" {
+        return false;
+    }
+    if lower == "talk" || lower.ends_with("_talk") || lower.ends_with(" talk") {
+        return true;
+    }
+    matches!(
+        lower.as_str(),
+        "category"
+            | "special"
+            | "wikipedia"
+            | "project"
+            | "help"
+            | "template"
+            | "file"
+            | "image"
+            | "media"
+            | "mediawiki"
+            | "module"
+            | "draft"
+            | "timedtext"
+            | "topic"
+            | "user"
+            | "gadget"
+            | "gadget_definition"
+            | "gadget definition"
+    )
+}
+
 /// Maximum number of rows for a data table to be flattened into a `ChunkKind::Table` chunk.
 pub const MAX_TABLE_ROWS: usize = 20;
 

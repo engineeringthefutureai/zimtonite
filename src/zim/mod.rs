@@ -418,7 +418,7 @@ fn is_random_article_candidate(dir: &ZimDirEntry) -> bool {
     if mime_base != "text/html" {
         return false;
     }
-    !dir.url.starts_with('_')
+    !dir.url.starts_with('_') && !crate::chunker::is_non_article_namespace(&dir.url, &dir.title)
 }
 
 fn is_html_meta_refresh(data: &[u8]) -> bool {

@@ -13,7 +13,8 @@ use tokio::sync::{broadcast, Mutex, RwLock};
 use uuid::Uuid;
 
 use crate::chunker::{
-    chunk_article, estimate_tokens, html::parse_and_merge_sections, reextract_chunk,
+    chunk_article, estimate_tokens, html::parse_and_merge_sections, is_non_article_namespace,
+    reextract_chunk,
 };
 use crate::config::Config;
 use crate::db::{Database, McpTokenRecord as DbMcpTokenRecord, NewBook};
@@ -148,13 +149,15 @@ impl ChunkSource for ZimChunkSource {
             return Ok(None);
         };
         let is_content_ns = dir.namespace == b'C' || dir.namespace == b'A';
-        let redirect_target = if is_content_ns {
+        let non_article = is_non_article_namespace(&dir.url, &dir.title);
+        let redirect_target = if is_content_ns && !non_article {
             resolve_redirect_target_idx(&self.archive, &dir)?
         } else {
             None
         };
         let mime_base = dir.mime_type.split(';').next().unwrap_or("").trim();
         let is_html_article = is_content_ns
+            && !non_article
             && redirect_target.is_none()
             && !dir.is_redirect()
             && mime_base.eq_ignore_ascii_case("text/html")
@@ -185,6 +188,7 @@ impl ChunkSource for ZimChunkSource {
             || entry.is_redirect()
             || !mime_base.eq_ignore_ascii_case("text/html")
             || entry.url.starts_with('_')
+            || is_non_article_namespace(&entry.url, &entry.title)
         {
             return Ok(Vec::new());
         }
