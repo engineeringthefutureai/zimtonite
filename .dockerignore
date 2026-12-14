@@ -1,0 +1,23 @@
+# Version control & local secrets
+.git
+.gitignore
+.env
+.env.*
+*.swp
+
+# Build artifacts
+target/
+
+# Runtime data (mounted at /data in container)
+zims/
+indexes/
+spool/
+zimtonite.db
+zimtonite.db-*
+
+# Documentation & container metadata
+docs/
+README.md
+AGENTS.md
+Dockerfile
+.dockerignore
