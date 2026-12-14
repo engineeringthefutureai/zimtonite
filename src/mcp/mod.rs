@@ -510,44 +510,10 @@ where
     Ok(())
 }
 
-/// Placeholder backend used by [`serve_stdio`] until Wave 3 wires concrete services.
-#[derive(Debug, Default)]
-struct StubMcpBackend;
-
-#[async_trait]
-impl McpBackend for StubMcpBackend {
-    async fn search(&self, query: &SearchQuery) -> Result<SearchResponse> {
-        Ok(SearchResponse {
-            hits: Vec::new(),
-            mode_used: query.mode,
-            fallback_reason: Some("search backend not initialized".to_string()),
-            elapsed_ms: 0,
-        })
-    }
-
-    async fn read_chunk(
-        &self,
-        _book_slug: Option<&str>,
-        _chunk_id: u64,
-        _max_tokens: usize,
-        _neighbors: u8,
-    ) -> Result<Option<McpReadResult>> {
-        Ok(None)
-    }
-
-    async fn list_sources(&self) -> Result<Vec<BookRecord>> {
-        Ok(Vec::new())
-    }
-
-    async fn verify_token_hash(&self, _token_hash: &str) -> Result<bool> {
-        Ok(false)
-    }
-}
-
 /// Runs the MCP server over stdio for desktop MCP clients.
 pub async fn serve_stdio(config: Config) -> Result<()> {
-    config.ensure_dirs()?;
-    serve_stdio_with_backend(Arc::new(StubMcpBackend)).await
+    let runtime = crate::app::AppRuntime::open(config)?;
+    serve_stdio_with_backend(runtime).await
 }
 
 fn parse_args<T: for<'de> Deserialize<'de>>(

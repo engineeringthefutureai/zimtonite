@@ -330,8 +330,10 @@ fn resolve_questions_path(config: &Config, args: &EvalArgs) -> Result<std::path:
     let candidates = [
         config.data_dir.join("eval").join("questions.json"),
         config.data_dir.join("eval").join("questions.jsonl"),
+        config.data_dir.join("eval").join("benchmark_en_100.json"),
         std::path::PathBuf::from("eval/questions.json"),
         std::path::PathBuf::from("eval/questions.jsonl"),
+        std::path::PathBuf::from("eval/benchmark_en_100.json"),
     ];
     for candidate in candidates {
         if candidate.exists() {
@@ -344,13 +346,9 @@ fn resolve_questions_path(config: &Config, args: &EvalArgs) -> Result<std::path:
 }
 
 /// Executes the section-level evaluation suite and produces an [`EvalReport`].
-///
-/// Wave 3 wires the concrete [`crate::search::SearchService`] implementation into [`run_eval_with_backend`].
 pub async fn run_eval(config: &Config, args: &EvalArgs) -> Result<EvalReport> {
-    let _questions_path = resolve_questions_path(config, args)?;
-    Err(ZimtoniteError::Search(
-        "search service not wired for headless eval".to_string(),
-    ))
+    let runtime = crate::app::AppRuntime::open(config.clone())?;
+    run_eval_with_backend(config, args, runtime.as_ref()).await
 }
 
 #[cfg(test)]

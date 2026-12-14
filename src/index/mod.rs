@@ -32,14 +32,21 @@ pub use traits::{
 pub use vector_store::{normalize_l2, VectorBookIndex, VectorHit};
 pub use watcher::{scan_zims_dir, ZimDirWatcher, ZimWatchEvent};
 
+use crate::app::AppRuntime;
 use crate::config::{Config, IndexArgs};
-use crate::error::{Result, ZimtoniteError};
+use crate::error::Result;
 use crate::types::JobRecord;
 
 /// Executes (or resumes) the durable 5-stage indexing pipeline for a book.
 pub async fn run_index_job(config: &Config, args: &IndexArgs) -> Result<JobRecord> {
-    let _ = (config, args);
-    Err(ZimtoniteError::Index(
-        "run_index_job requires Wave 3 ZimArchive/Database trait wiring".to_string(),
-    ))
+    let runtime = AppRuntime::open(config.clone())?;
+    let options = JobRunnerOptions {
+        confirm_cost: args.confirm_cost,
+        max_cost_usd: args.max_cost_usd,
+        reindex: args.reindex,
+        ..Default::default()
+    };
+    runtime
+        .run_index_headless(&args.book, args.provider.as_deref(), options)
+        .await
 }

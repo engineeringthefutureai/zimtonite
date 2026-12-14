@@ -22,11 +22,12 @@ use axum::{
 use tokio::net::TcpListener;
 use tower_http::trace::TraceLayer;
 
+use crate::app::AppRuntime;
 use crate::config::Config;
 use crate::error::Result;
 use crate::mcp::{self, McpBackend};
 use crate::web::auth::{resolve_admin_password_hash, SessionStore};
-use crate::web::backend::{AdminBackend, ContentBackend, LibraryBackend, StubBackend};
+use crate::web::backend::{AdminBackend, ContentBackend, LibraryBackend};
 use crate::web::metrics::WebMetrics;
 
 struct ReaderAuthGate<B> {
@@ -129,9 +130,9 @@ where
 
 /// Starts the Zimtonite HTTP server and background job/library services.
 pub async fn serve(config: Config) -> Result<()> {
-    config.ensure_dirs()?;
-    let backend = Arc::new(StubBackend::default());
-    let app = build_full_router(config.clone(), backend);
+    let runtime = AppRuntime::open(config.clone())?;
+    runtime.start_background_services().await?;
+    let app = build_full_router(config.clone(), runtime);
     let listener = TcpListener::bind(config.bind_addr).await?;
     tracing::info!(addr = %config.bind_addr, "listening for HTTP connections");
     axum::serve(listener, app).await?;

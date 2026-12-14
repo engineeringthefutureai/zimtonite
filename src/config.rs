@@ -43,6 +43,8 @@ pub enum Command {
     Index(IndexArgs),
     /// Run the 220-question section-level search evaluation benchmark.
     Eval(EvalArgs),
+    /// Run the MCP server over stdio for desktop MCP clients.
+    Mcp,
 }
 
 /// Arguments for `zimtonite serve`.
@@ -207,7 +209,7 @@ impl Config {
                 args.admin_password_hash.clone(),
                 args.admin_password.clone(),
             ),
-            Command::Index(_) | Command::Eval(_) => (
+            Command::Index(_) | Command::Eval(_) | Command::Mcp => (
                 env_socket_addr("ZIMTONITE_BIND_ADDR")?,
                 non_empty_env("ZIMTONITE_ADMIN_PASSWORD_HASH"),
                 non_empty_env("ZIMTONITE_ADMIN_PASSWORD"),
@@ -373,5 +375,14 @@ admin_password_hash = "$argon2id$v=19$m=19456,t=2,p=1$abc$xyz"
         assert!(!dbg.contains("super-secret-pass"));
         assert!(!dbg.contains("$argon2id$"));
         assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn parses_mcp_stdio_subcommand() {
+        let cli = Cli::try_parse_from(["zimtonite", "--data-dir", "/tmp/z", "mcp"])
+            .expect("mcp cli parses");
+        assert!(matches!(cli.command, Command::Mcp));
+        let cfg = Config::from_parsed_cli(&cli).expect("config builds");
+        assert_eq!(cfg.data_dir, PathBuf::from("/tmp/z"));
     }
 }

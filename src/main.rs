@@ -3,7 +3,7 @@
 use std::process::ExitCode;
 
 use tracing_subscriber::EnvFilter;
-use zimtonite::{eval, index, web, Command, Config, Result};
+use zimtonite::{eval, index, mcp, web, Command, Config, Result};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -35,10 +35,14 @@ async fn run() -> Result<()> {
             println!("{json}");
             Ok(())
         }
+        Command::Mcp => mcp::serve_stdio(config).await,
     }
 }
 
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .try_init();
 }
