@@ -196,6 +196,22 @@ impl ZimArchive {
         self.materialize_dir_entry(dir).map(Some)
     }
 
+    /// Returns the number of non-redirect, main-article HTML candidates in `C/`/`A/`.
+    ///
+    /// Scans directory entries without decompressing clusters, excluding `Category:` and
+    /// utility/maintenance namespaces while keeping `Portal:` pages.
+    pub fn count_article_entries(&self) -> Result<u64> {
+        let mut count = 0u64;
+        for idx in 0..self.header.entry_count {
+            if let Some(dir) = self.get_dir_entry(idx)? {
+                if is_random_article_candidate(&dir) {
+                    count += 1;
+                }
+            }
+        }
+        Ok(count)
+    }
+
     /// Returns the `{namespace}/{url}` path of a random HTML content article.
     pub fn random_article_url(&self) -> Result<Option<String>> {
         let total = self.header.entry_count;
@@ -765,6 +781,9 @@ mod tests {
         assert_eq!(meta.snapshot_date, "2026-11-18");
         assert_eq!(meta.article_count, 43_687);
         assert_eq!(meta.main_page_url.as_deref(), Some("C/index"));
+
+        let filtered_count = archive.count_article_entries().unwrap();
+        assert!(filtered_count > 100 && filtered_count < 2_000);
 
         // Main page reads cleanly with both C/ prefix and without.
         let main_a = archive.get_entry_by_url("C/index").unwrap().unwrap();

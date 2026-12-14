@@ -60,21 +60,28 @@ impl Database {
         let size_bytes = to_sql_i64(book.size_bytes)?;
 
         self.with_conn(|conn| {
-            let existing: Option<(i64, String, String)> = conn
+            let existing: Option<(i64, String, String, i64)> = conn
                 .query_row(
-                    "SELECT id, uuid, index_status FROM books WHERE slug = ?1",
+                    "SELECT id, uuid, index_status, article_count FROM books WHERE slug = ?1",
                     params![book.slug],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )
                 .optional()?;
 
-            if let Some((id, existing_uuid, existing_status)) = existing {
+            if let Some((id, existing_uuid, existing_status, existing_article_count)) = existing {
+                let same_indexed_snapshot =
+                    existing_uuid == book.uuid && existing_status != IndexStatus::None.as_str();
                 let next_status = if existing_uuid != book.uuid
                     && existing_status != IndexStatus::None.as_str()
                 {
                     IndexStatus::Stale.as_str().to_string()
                 } else {
                     existing_status
+                };
+                let effective_article_count = if same_indexed_snapshot {
+                    existing_article_count
+                } else {
+                    article_count
                 };
 
                 conn.execute(
@@ -96,7 +103,7 @@ impl Database {
                         book.language,
                         book.description,
                         book.snapshot_date,
-                        article_count,
+                        effective_article_count,
                         size_bytes,
                         book.uuid,
                         next_status,
@@ -192,6 +199,24 @@ impl Database {
                     now,
                     i64::from(book_id)
                 ],
+            )
+            .map_err(Into::into)
+        })?;
+
+        if updated == 0 {
+            return Err(ZimtoniteError::NotFound(format!("book id {book_id}")));
+        }
+        Ok(())
+    }
+
+    /// Updates a book's reported content article count (e.g. after Stage 2 indexing).
+    pub fn update_book_article_count(&self, book_id: u32, article_count: u64) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let count_i64 = to_sql_i64(article_count)?;
+        let updated = self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE books SET article_count = ?1, updated_at = ?2 WHERE id = ?3",
+                params![count_i64, now, i64::from(book_id)],
             )
             .map_err(Into::into)
         })?;

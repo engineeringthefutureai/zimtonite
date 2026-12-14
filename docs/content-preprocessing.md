@@ -19,6 +19,7 @@ Before decompressing any ZIM cluster, `ZimChunkSource::entry_meta` and `is_non_a
   - ZIM binary redirects in `C/`/`A/` are recorded as title aliases in `collect_title_aliases` without cluster decompression.
   - HTML `<meta http-equiv="refresh">` redirect stubs and Wikipedia disambiguation pages (`(disambiguation)` in title, `#disambigbox` / `.dmbox` / `.disambiguation` / `#disambig`, or `"may refer to:"` lead text) yield zero chunks.
   - `ZimArchive::random_article_url` applies the same `is_non_article_namespace` and meta-refresh checks so `/random/{book}` never lands on utility or stub pages.
+- **Reported article count:** Pre-index discovery counts filtered `C/`/`A/` HTML candidates (`ZimArchive::count_article_entries`, excluding `Category:` and utility pages), and Stage 2 indexing updates `books.article_count` to the exact count of content articles that yielded chunks (excluding redirect stubs and disambiguation pages).
 
 ## 2. Main-Article DOM Extraction & Stripped Chrome
 

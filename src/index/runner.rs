@@ -166,6 +166,9 @@ pub struct JobCheckpoint {
     pub next_entry_idx: u32,
     /// Stage 2: HTML articles processed so far.
     pub articles_processed: u64,
+    /// Stage 2: articles that yielded at least one non-empty content chunk (excludes stubs).
+    #[serde(default)]
+    pub indexed_articles: u64,
     /// Stage 2: total HTML articles discovered in Stage 1.
     pub total_html_articles: u64,
     /// Stage 2: total chunks written to Tantivy and temporary spool.
@@ -572,6 +575,9 @@ impl JobRunner {
                 if meta.is_html_article && meta.redirect_target.is_none() {
                     let chunks = source.extract_chunks(book.id, entry_idx)?;
                     let entry_aliases = aliases.get(&entry_idx).map(Vec::as_slice).unwrap_or(&[]);
+                    if !chunks.is_empty() {
+                        ckpt.indexed_articles += 1;
+                    }
                     for chunk in &chunks {
                         writer.add_chunk(chunk, entry_aliases)?;
                         spool.append(&SpoolChunkRecord::from(chunk))?;
@@ -612,12 +618,14 @@ impl JobRunner {
             Some(CURRENT_CHUNKER_VERSION),
             None,
         )?;
+        self.books
+            .update_book_article_count(book.id, ckpt.indexed_articles)?;
         self.jobs.append_job_log(
             job.id,
             "info",
             &format!(
-                "stage 2 complete: {} chunks spooled; keyword search live",
-                ckpt.chunks_spooled
+                "stage 2 complete: {} content articles, {} chunks spooled; keyword search live",
+                ckpt.indexed_articles, ckpt.chunks_spooled
             ),
         )?;
 
@@ -1132,6 +1140,14 @@ mod tests {
                 b.index_status = status;
                 b.chunker_version = chunker_version;
                 b.provider_id = provider_id.map(str::to_string);
+            }
+            Ok(())
+        }
+
+        fn update_book_article_count(&self, book_id: u32, article_count: u64) -> Result<()> {
+            let mut guard = self.books.lock().expect("lock");
+            if let Some(b) = guard.get_mut(&book_id) {
+                b.article_count = article_count;
             }
             Ok(())
         }

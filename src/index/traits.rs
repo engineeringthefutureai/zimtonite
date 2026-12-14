@@ -53,6 +53,12 @@ pub trait BookStore: Send + Sync {
         chunker_version: Option<u32>,
         provider_id: Option<&str>,
     ) -> Result<()>;
+
+    /// Updates a book's reported content article count once indexed.
+    fn update_book_article_count(&self, book_id: u32, article_count: u64) -> Result<()> {
+        let _ = (book_id, article_count);
+        Ok(())
+    }
 }
 
 /// Durable job checkpoint and log persistence interface backed by SQLite.

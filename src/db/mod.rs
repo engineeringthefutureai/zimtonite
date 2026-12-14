@@ -186,8 +186,10 @@ mod tests {
             .expect("allow scripts");
         db.update_book_index_state(b1.id, IndexStatus::Semantic, Some(1), Some("local-gemma"))
             .expect("set semantic");
+        db.update_book_article_count(b1.id, 100)
+            .expect("update real article count");
 
-        // Same UUID preserves Semantic status and allow_scripts.
+        // Same UUID preserves Semantic status, allow_scripts, and Stage 2 article_count.
         let updated_same_uuid = db
             .upsert_book(&sample_book("wiki_top", "uuid-a"))
             .expect("upsert same uuid");
@@ -195,12 +197,14 @@ mod tests {
         assert_eq!(updated_same_uuid.index_status, IndexStatus::Semantic);
         assert!(updated_same_uuid.allow_scripts);
         assert_eq!(updated_same_uuid.chunker_version, Some(1));
+        assert_eq!(updated_same_uuid.article_count, 100);
 
-        // New UUID marks previously indexed book Stale.
+        // New UUID marks previously indexed book Stale and resets article_count.
         let updated_new_uuid = db
             .upsert_book(&sample_book("wiki_top", "uuid-b"))
             .expect("upsert new uuid");
         assert_eq!(updated_new_uuid.index_status, IndexStatus::Stale);
+        assert_eq!(updated_new_uuid.article_count, 1_234);
 
         let all = db.list_books().expect("list books");
         assert_eq!(all.len(), 1);

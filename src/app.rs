@@ -253,6 +253,10 @@ impl BookStore for DbBookStore {
         self.db
             .update_book_index_state(book_id, status, chunker_version, provider_id)
     }
+
+    fn update_book_article_count(&self, book_id: u32, article_count: u64) -> Result<()> {
+        self.db.update_book_article_count(book_id, article_count)
+    }
 }
 
 /// [`JobStore`] adapter backed by [`Database`].
@@ -739,6 +743,11 @@ impl AppRuntime {
             };
             let meta = archive.metadata()?;
             let size_bytes = std::fs::metadata(&path)?.len();
+            let filtered_article_count = if archive.entry_count() > 0 {
+                archive.count_article_entries()?
+            } else {
+                meta.article_count
+            };
 
             let allow_scripts = existing_before
                 .get(&slug)
@@ -752,7 +761,7 @@ impl AppRuntime {
                 language: meta.language.clone(),
                 description: meta.description.clone(),
                 snapshot_date: meta.snapshot_date.clone(),
-                article_count: meta.article_count,
+                article_count: filtered_article_count,
                 size_bytes,
                 uuid: meta.uuid.clone(),
                 allow_scripts,
@@ -1359,15 +1368,20 @@ impl AdminBackend for AppRuntime {
                 }
             };
             let meta = archive.metadata()?.clone();
+            let filtered_count = if archive.entry_count() > 0 {
+                archive.count_article_entries()?
+            } else {
+                meta.article_count
+            };
             drop(archive);
             std::fs::rename(&tmp_clone, &target_clone)?;
             let size = std::fs::metadata(&target_clone)?.len();
-            Ok((meta, size))
+            Ok((meta, filtered_count, size))
         })
         .await
         .map_err(|err| ZimtoniteError::Internal(format!("upload task failed: {err}")))??;
 
-        let (zim_meta, size_bytes) = meta;
+        let (zim_meta, filtered_count, size_bytes) = meta;
         let slug = slug_from_filename(&clean_name);
         let existing_allow = self
             .db
@@ -1382,7 +1396,7 @@ impl AdminBackend for AppRuntime {
             language: zim_meta.language,
             description: zim_meta.description,
             snapshot_date: zim_meta.snapshot_date,
-            article_count: zim_meta.article_count,
+            article_count: filtered_count,
             size_bytes,
             uuid: zim_meta.uuid,
             allow_scripts: existing_allow,
