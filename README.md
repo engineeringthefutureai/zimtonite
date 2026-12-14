@@ -2,9 +2,19 @@
 
 An open-source offline knowledge server for [ZIM](https://openzim.org/) archives with built-in hybrid (semantic + keyword) search.
 
-> **Status:** Initial design / pre-implementation. See [docs/initial-design.md](docs/initial-design.md) for the full design document.
+> **Status:** Early implementation (`dev` branch) — working single binary with ZIM v6.3 reader, hybrid search, offline Web UI, MCP server, and Docker packaging. See [docs/initial-design.md](docs/initial-design.md) for the design spec.
 
-Zimtonite is designed as a single self-contained Rust binary that replaces `kiwix-serve` for self-hosters while adding section-level hybrid search, durable background indexing, a unified reader/admin web UI, a JSON API, and an MCP server.
+Zimtonite is a self-contained binary that replaces `kiwix-serve` for self-hosters while adding section-level hybrid search, durable background indexing, a unified reader/admin web UI, a JSON API, and an MCP server.
+
+## Screenshots
+
+| Library Home | Hybrid Search |
+| --- | --- |
+| ![Reader home showing library card and recently read articles](docs/screenshots/home.png) | ![Hybrid search results with highlighted snippets and top-match infobox](docs/screenshots/search.png) |
+
+| Article Reader | Admin Library |
+| --- | --- |
+| ![Antarctica ZIM article with injected search header and infobox](docs/screenshots/article.png) | ![Admin library table showing book status, script CSP policy, and actions](docs/screenshots/admin-library.png) |
 
 ## Key Features
 
