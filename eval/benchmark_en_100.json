@@ -1,0 +1,587 @@
+[
+  {
+    "id": "kw-01",
+    "question": "Where did African Americans settle during the Great Migration?",
+    "is_paraphrased": false,
+    "is_unanswerable": false,
+    "gold_title": "African Americans",
+    "gold_section": "Great migration and civil rights movement",
+    "book_slug": null
+  },
+  {
+    "id": "kw-02",
+    "question": "What percentage of dementia cases are linked to alcoholism?",
+    "is_paraphrased": false,
+    "is_unanswerable": false,
+    "gold_title": "Alcoholism",
+    "gold_section": "Psychiatric",
+    "book_slug": null
+  },
+  {
+    "id": "kw-03",
+    "question": "What was Amazon originally named when Jeff Bezos founded it in 1994?",
+    "is_paraphrased": false,
+    "is_unanswerable": false,
+    "gold_title": "Amazon (company)",
+    "gold_section": "1994–2010",
+    "book_slug": null
+  },
+  {
+    "id": "kw-04",
+    "question": "When did amphibians first develop from lobe-finned fish in the Devonian period?",
+    "is_paraphrased": false,
+    "is_unanswerable": false,
+    "gold_title": "Amphibian",
+    "gold_section": "Evolutionary history",
+    "book_slug": null
+  },
+  {
+    "id": "kw-05",
+    "question": "What are the four stands of Anfield football stadium?",
+    "is_paraphrased": false,
+    "is_unanswerable": false,
+    "gold_title": "Anfield",
+    "gold_section": "Structures and facilities",
+    "book_slug": null
+  },
+  {
+    "id": "kw-06",
+    "question": "What is the largest animal ever to have lived on Earth?",
+    "is_paraphrased": false,
+    "is_unanswerable": false,
+    "gold_title": "Animal",
+    "gold_section": "Size",
+    "book_slug": null
+  },
+  {
+    "id": "kw-07",
+    "question": "Which islands and continents lack native ant species?",
+    "is_paraphrased": false,
+    "is_unanswerable": false,
+    "gold_title": "Ant",
+    "gold_section": "Distribution and diversity",
+    "book_slug": null
+  },
+  {
+    "id": "kw-08",
+    "question": "What fossil flora existed in Antarctica during the Triassic period?",
+    "is_paraphrased": false,
+    "is_unanswerable": false,
+    "gold_title": "Antarctica",
+    "gold_section": "Mesozoic era (252–66 Ma)",
+    "book_slug": null
+  },
+  {
+    "id": "kw-09",
+    "question": "Who standardized Arabic grammar and diacritics in the seventh century?",
+    "is_paraphrased": false,
+    "is_unanswerable": false,
+    "gold_title": "Arabic",
+    "gold_section": "Standardization",
+    "book_slug": null
+  },
+  {
+    "id": "kw-10",
+    "question": "Why must arthropods undergo ecdysis or moulting to grow?",
+    "is_paraphrased": false,
+    "is_unanswerable": false,
+    "gold_title": "Arthropod",
+    "gold_section": "Moulting",
+    "book_slug": null
+  },
+  {
+    "id": "kw-11",
+    "question": "What are the oldest known bat fossils in the fossil record?",
+    "is_paraphrased": false,
+    "is_unanswerable": false,
+    "gold_title": "Bat",
+    "gold_section": "Evolution",
+    "book_slug": null
+  },
+  {
+    "id": "kw-12",
+    "question": "What proportion of all animal species are beetles in order Coleoptera?",
+    "is_paraphrased": false,
+    "is_unanswerable": false,
+    "gold_title": "Beetle",
+    "gold_section": "Distribution and diversity",
+    "book_slug": null
+  },
+  {
+    "id": "kw-13",
+    "question": "When was the first issue of Billboard published in Cincinnati?",
+    "is_paraphrased": false,
+    "is_unanswerable": false,
+    "gold_title": "Billboard (magazine)",
+    "gold_section": "Early history",
+    "book_slug": null
+  },
+  {
+    "id": "kw-14",
+    "question": "Which group of theropod dinosaurs do most scientists consider birds to belong to?",
+    "is_paraphrased": false,
+    "is_unanswerable": false,
+    "gold_title": "Bird",
+    "gold_section": "Dinosaurs and the origin of birds",
+    "book_slug": null
+  },
+  {
+    "id": "kw-15",
+    "question": "What scientific discoveries happened in Birmingham during World War II?",
+    "is_paraphrased": false,
+    "is_unanswerable": false,
+    "gold_title": "Birmingham",
+    "gold_section": "20th century and contemporary",
+    "book_slug": null
+  },
+  {
+    "id": "kw-16",
+    "question": "What minerals make up the two calcareous valves of a bivalve shell?",
+    "is_paraphrased": false,
+    "is_unanswerable": false,
+    "gold_title": "Bivalvia",
+    "gold_section": "Mantle and shell",
+    "book_slug": null
+  },
+  {
+    "id": "kw-17",
+    "question": "Why did Bob Dylan walk out of The Ed Sullivan Show in 1963?",
+    "is_paraphrased": false,
+    "is_unanswerable": false,
+    "gold_title": "Bob Dylan",
+    "gold_section": "1963–1965: Protest music and Another Side",
+    "book_slug": null
+  },
+  {
+    "id": "kw-18",
+    "question": "How did James W. Marshall discover gold at Sutter's Mill in California?",
+    "is_paraphrased": false,
+    "is_unanswerable": false,
+    "gold_title": "California gold rush",
+    "gold_section": "Marshall's discovery",
+    "book_slug": null
+  },
+  {
+    "id": "kw-19",
+    "question": "Why did Carl Linnaeus travel to Lapland in 1732?",
+    "is_paraphrased": false,
+    "is_unanswerable": false,
+    "gold_title": "Carl Linnaeus",
+    "gold_section": "Expedition to Lapland",
+    "book_slug": null
+  },
+  {
+    "id": "kw-20",
+    "question": "How did Charlie Chaplin first perform on stage at age five?",
+    "is_paraphrased": false,
+    "is_unanswerable": false,
+    "gold_title": "Charlie Chaplin",
+    "gold_section": "Young performer",
+    "book_slug": null
+  },
+  {
+    "id": "kw-21",
+    "question": "Who coined the term dinosaur in 1842?",
+    "is_paraphrased": false,
+    "is_unanswerable": false,
+    "gold_title": "Dinosaur",
+    "gold_section": "Etymology",
+    "book_slug": null
+  },
+  {
+    "id": "kw-22",
+    "question": "When did the Vikings establish a fortified base in Dublin?",
+    "is_paraphrased": false,
+    "is_unanswerable": false,
+    "gold_title": "Dublin",
+    "gold_section": "Middle Ages",
+    "book_slug": null
+  },
+  {
+    "id": "kw-23",
+    "question": "Where did Elvis Presley record his first acetate disc with Sam Phillips?",
+    "is_paraphrased": false,
+    "is_unanswerable": false,
+    "gold_title": "Elvis Presley",
+    "gold_section": "Sam Phillips and Sun Records",
+    "book_slug": null
+  },
+  {
+    "id": "kw-24",
+    "question": "How does the induced fit lock and key model explain enzyme specificity?",
+    "is_paraphrased": false,
+    "is_unanswerable": false,
+    "gold_title": "Enzyme",
+    "gold_section": "Induced fit model",
+    "book_slug": null
+  },
+  {
+    "id": "kw-25",
+    "question": "What is the primary role of the umbra during a total solar eclipse?",
+    "is_paraphrased": false,
+    "is_unanswerable": false,
+    "gold_title": "Solar eclipse",
+    "gold_section": "Geometry",
+    "book_slug": null
+  },
+  {
+    "id": "para-01",
+    "question": "Which Liverpool football ground has a single-tiered stand called the Kop and was expanded in 2015?",
+    "is_paraphrased": true,
+    "is_unanswerable": false,
+    "gold_title": "Anfield",
+    "gold_section": "Phase one (2015–16): Main Stand redevelopment",
+    "book_slug": null
+  },
+  {
+    "id": "para-02",
+    "question": "How do flying mammals with patagium membranes compare in agility to feathered vertebrates?",
+    "is_paraphrased": true,
+    "is_unanswerable": false,
+    "gold_title": "Bat",
+    "gold_section": "Introduction",
+    "book_slug": null
+  },
+  {
+    "id": "para-03",
+    "question": "Which aquatic molluscs lack a brain and rely on paired ganglia and mantle margin sensors?",
+    "is_paraphrased": true,
+    "is_unanswerable": false,
+    "gold_title": "Bivalvia",
+    "gold_section": "Nervous system",
+    "book_slug": null
+  },
+  {
+    "id": "para-04",
+    "question": "Which wild feline native to North America hunts mostly around dusk and dawn and leaves clawless footprints?",
+    "is_paraphrased": true,
+    "is_unanswerable": false,
+    "gold_title": "Bobcat",
+    "gold_section": "Behavior and ecology",
+    "book_slug": null
+  },
+  {
+    "id": "para-05",
+    "question": "Which 18th-century Swedish naturalist introduced binomial naming and spent Christmas in Falun before earning his doctorate?",
+    "is_paraphrased": true,
+    "is_unanswerable": false,
+    "gold_title": "Carl Linnaeus",
+    "gold_section": "Doctorate",
+    "book_slug": null
+  },
+  {
+    "id": "para-06",
+    "question": "What silent film comedian signed a $670,000 annual contract with Mutual studio at age 26?",
+    "is_paraphrased": true,
+    "is_unanswerable": false,
+    "gold_title": "Charlie Chaplin",
+    "gold_section": "Mutual",
+    "book_slug": null
+  },
+  {
+    "id": "para-07",
+    "question": "How does an inverted full-back move when their soccer team has possession?",
+    "is_paraphrased": true,
+    "is_unanswerable": false,
+    "gold_title": "Defender (association football)",
+    "gold_section": "Inverted full-backs",
+    "book_slug": null
+  },
+  {
+    "id": "para-08",
+    "question": "Where was the first American Mesozoic reptile skeleton, Hadrosaurus foulkii, unearthed in New Jersey?",
+    "is_paraphrased": true,
+    "is_unanswerable": false,
+    "gold_title": "Dinosaur",
+    "gold_section": "Discoveries in North America",
+    "book_slug": null
+  },
+  {
+    "id": "para-09",
+    "question": "Why was the Irish capital historically named Blackpool in Middle Irish?",
+    "is_paraphrased": true,
+    "is_unanswerable": false,
+    "gold_title": "Dublin",
+    "gold_section": "Etymology",
+    "book_slug": null
+  },
+  {
+    "id": "para-10",
+    "question": "Which British monarch refused evacuation to Canada during the London Blitz in World War II?",
+    "is_paraphrased": true,
+    "is_unanswerable": false,
+    "gold_title": "Elizabeth II",
+    "gold_section": "Second World War",
+    "book_slug": null
+  },
+  {
+    "id": "para-11",
+    "question": "Which tall flightless Australian bird was first spotted by Dutch sailors under Willem de Vlamingh in 1696?",
+    "is_paraphrased": true,
+    "is_unanswerable": false,
+    "gold_title": "Emu",
+    "gold_section": "History",
+    "book_slug": null
+  },
+  {
+    "id": "para-12",
+    "question": "Which organelle acts as the cellular powerhouse by oxidizing sugars and fats to generate ATP?",
+    "is_paraphrased": true,
+    "is_unanswerable": false,
+    "gold_title": "Eukaryote",
+    "gold_section": "Mitochondria",
+    "book_slug": null
+  },
+  {
+    "id": "para-13",
+    "question": "What mechanisms allow heritable traits to vary without altering DNA nucleotide sequences?",
+    "is_paraphrased": true,
+    "is_unanswerable": false,
+    "gold_title": "Evolution",
+    "gold_section": "Epigenetics",
+    "book_slug": null
+  },
+  {
+    "id": "para-14",
+    "question": "How did angiosperms diversify rapidly through mutualistic relationships with insects and bats?",
+    "is_paraphrased": true,
+    "is_unanswerable": false,
+    "gold_title": "Flowering plant",
+    "gold_section": "Coevolution with pollinators",
+    "book_slug": null
+  },
+  {
+    "id": "para-15",
+    "question": "Why is the distinction between toads and other tailless amphibians not taxonomically valid?",
+    "is_paraphrased": true,
+    "is_unanswerable": false,
+    "gold_title": "Frog",
+    "gold_section": "Etymology and taxonomy",
+    "book_slug": null
+  },
+  {
+    "id": "para-16",
+    "question": "Where were 600,000-year-old Neanderthal remains discovered in Central Europe?",
+    "is_paraphrased": true,
+    "is_unanswerable": false,
+    "gold_title": "Germany",
+    "gold_section": "Prehistory",
+    "book_slug": null
+  },
+  {
+    "id": "para-17",
+    "question": "How did the 1839 opium stockpile eradication lead to British colonial control of a southern Chinese harbor?",
+    "is_paraphrased": true,
+    "is_unanswerable": false,
+    "gold_title": "Hong Kong",
+    "gold_section": "British colony",
+    "book_slug": null
+  },
+  {
+    "id": "para-18",
+    "question": "Which 1993 archaeological excavation near Vauxhall Bridge revealed a Bronze Age timber crossing over the Thames?",
+    "is_paraphrased": true,
+    "is_unanswerable": false,
+    "gold_title": "London",
+    "gold_section": "Prehistory",
+    "book_slug": null
+  },
+  {
+    "id": "para-19",
+    "question": "How many constituent states and federal territories form the Southeast Asian constitutional elective monarchy?",
+    "is_paraphrased": true,
+    "is_unanswerable": false,
+    "gold_title": "Malaysia",
+    "gold_section": "Administrative divisions",
+    "book_slug": null
+  },
+  {
+    "id": "para-20",
+    "question": "What Mesoamerican society built Chichen Itza and Tikal across the Yucatan Peninsula and Belize?",
+    "is_paraphrased": true,
+    "is_unanswerable": false,
+    "gold_title": "Maya civilization",
+    "gold_section": "Geography",
+    "book_slug": null
+  },
+  {
+    "id": "para-21",
+    "question": "How can heart muscle tissue death occur without chest pain or noticeable symptoms?",
+    "is_paraphrased": true,
+    "is_unanswerable": false,
+    "gold_title": "Myocardial infarction",
+    "gold_section": "Absence",
+    "book_slug": null
+  },
+  {
+    "id": "para-22",
+    "question": "What Xhosa childhood forename meaning troublemaker was given to South Africa's first black president at birth in Mvezo?",
+    "is_paraphrased": true,
+    "is_unanswerable": false,
+    "gold_title": "Nelson Mandela",
+    "gold_section": "Childhood: 1918–1934",
+    "book_slug": null
+  },
+  {
+    "id": "para-23",
+    "question": "Which Manchester stadium suffered wartime bombing before adding roofs to all four stands by 1959?",
+    "is_paraphrased": true,
+    "is_unanswerable": false,
+    "gold_title": "Old Trafford",
+    "gold_section": "Completion of the master plan",
+    "book_slug": null
+  },
+  {
+    "id": "para-24",
+    "question": "How do frozen droplets grow inside storm cloud updrafts before falling as solid ice stones?",
+    "is_paraphrased": true,
+    "is_unanswerable": false,
+    "gold_title": "Precipitation",
+    "gold_section": "Hail",
+    "book_slug": null
+  },
+  {
+    "id": "para-25",
+    "question": "Which nocturnal North American mammal relies on hypersensitive unwebbed front paws for tactile perception?",
+    "is_paraphrased": true,
+    "is_unanswerable": false,
+    "gold_title": "Raccoon",
+    "gold_section": "Senses",
+    "book_slug": null
+  },
+  {
+    "id": "unans-01",
+    "question": "What causes superconductivity in high-temperature cuprate ceramics?",
+    "is_paraphrased": false,
+    "is_unanswerable": true,
+    "gold_title": null,
+    "gold_section": null,
+    "book_slug": null
+  },
+  {
+    "id": "unans-02",
+    "question": "How does Shor's quantum algorithm factor large integers?",
+    "is_paraphrased": false,
+    "is_unanswerable": true,
+    "gold_title": null,
+    "gold_section": null,
+    "book_slug": null
+  },
+  {
+    "id": "unans-03",
+    "question": "What is the orbital period of Saturn's moon Titan?",
+    "is_paraphrased": false,
+    "is_unanswerable": true,
+    "gold_title": null,
+    "gold_section": null,
+    "book_slug": null
+  },
+  {
+    "id": "unans-04",
+    "question": "How did the Meiji Restoration modernize Japanese railways?",
+    "is_paraphrased": false,
+    "is_unanswerable": true,
+    "gold_title": null,
+    "gold_section": null,
+    "book_slug": null
+  },
+  {
+    "id": "unans-05",
+    "question": "What ingredients are used in traditional Korean kimchi fermentation?",
+    "is_paraphrased": false,
+    "is_unanswerable": true,
+    "gold_title": null,
+    "gold_section": null,
+    "book_slug": null
+  },
+  {
+    "id": "unans-06",
+    "question": "How does the Raft consensus algorithm elect a cluster leader?",
+    "is_paraphrased": false,
+    "is_unanswerable": true,
+    "gold_title": null,
+    "gold_section": null,
+    "book_slug": null
+  },
+  {
+    "id": "unans-07",
+    "question": "What caused the 1986 Chernobyl nuclear power plant reactor meltdown?",
+    "is_paraphrased": false,
+    "is_unanswerable": true,
+    "gold_title": null,
+    "gold_section": null,
+    "book_slug": null
+  },
+  {
+    "id": "unans-08",
+    "question": "How do CRISPR-Cas9 guide RNAs target specific DNA sequences?",
+    "is_paraphrased": false,
+    "is_unanswerable": true,
+    "gold_title": null,
+    "gold_section": null,
+    "book_slug": null
+  },
+  {
+    "id": "unans-09",
+    "question": "What architectural techniques were used to construct the Taj Mahal dome?",
+    "is_paraphrased": false,
+    "is_unanswerable": true,
+    "gold_title": null,
+    "gold_section": null,
+    "book_slug": null
+  },
+  {
+    "id": "unans-10",
+    "question": "How does TCP congestion control adjust the congestion window after packet loss?",
+    "is_paraphrased": false,
+    "is_unanswerable": true,
+    "gold_title": null,
+    "gold_section": null,
+    "book_slug": null
+  },
+  {
+    "id": "unans-11",
+    "question": "What were the terms of the 1953 Korean War armistice agreement?",
+    "is_paraphrased": false,
+    "is_unanswerable": true,
+    "gold_title": null,
+    "gold_section": null,
+    "book_slug": null
+  },
+  {
+    "id": "unans-12",
+    "question": "How do lithium-iron-phosphate cathode batteries store charge?",
+    "is_paraphrased": false,
+    "is_unanswerable": true,
+    "gold_title": null,
+    "gold_section": null,
+    "book_slug": null
+  },
+  {
+    "id": "unans-13",
+    "question": "What geological processes formed the Grand Canyon strata?",
+    "is_paraphrased": false,
+    "is_unanswerable": true,
+    "gold_title": null,
+    "gold_section": null,
+    "book_slug": null
+  },
+  {
+    "id": "unans-14",
+    "question": "How does the Rust borrow checker enforce aliasing rules at compile time?",
+    "is_paraphrased": false,
+    "is_unanswerable": true,
+    "gold_title": null,
+    "gold_section": null,
+    "book_slug": null
+  },
+  {
+    "id": "unans-15",
+    "question": "What caused the collapse of the Bronze Age Minoan palace at Knossos?",
+    "is_paraphrased": false,
+    "is_unanswerable": true,
+    "gold_title": null,
+    "gold_section": null,
+    "book_slug": null
+  }
+]

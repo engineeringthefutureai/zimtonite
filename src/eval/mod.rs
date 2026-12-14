@@ -534,4 +534,61 @@ mod tests {
         assert_eq!(matrix[1].mode, SearchMode::Semantic);
         assert_eq!(matrix[2].mode, SearchMode::Hybrid);
     }
+
+    #[test]
+    fn loads_and_validates_benchmark_en_100_json() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("eval")
+            .join("benchmark_en_100.json");
+        let questions = load_questions(&path).expect("load benchmark_en_100.json");
+        assert!(questions.len() >= 60);
+
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut keyword_count = 0usize;
+        let mut paraphrased_count = 0usize;
+        let mut unanswerable_count = 0usize;
+
+        for q in &questions {
+            assert!(!q.id.trim().is_empty(), "empty question id");
+            assert!(
+                seen_ids.insert(q.id.clone()),
+                "duplicate question id {}",
+                q.id
+            );
+            assert!(!q.question.trim().is_empty(), "empty question {}", q.id);
+
+            if q.is_unanswerable {
+                unanswerable_count += 1;
+                assert!(
+                    q.gold_title.is_none() && q.gold_section.is_none(),
+                    "unanswerable question {} should not set gold_title/gold_section",
+                    q.id
+                );
+            } else {
+                if q.is_paraphrased {
+                    paraphrased_count += 1;
+                } else {
+                    keyword_count += 1;
+                }
+                assert!(
+                    q.gold_title
+                        .as_deref()
+                        .is_some_and(|t| !t.trim().is_empty()),
+                    "answerable question {} missing gold_title",
+                    q.id
+                );
+                assert!(
+                    q.gold_section
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty()),
+                    "answerable question {} missing gold_section",
+                    q.id
+                );
+            }
+        }
+
+        assert!(keyword_count >= 25);
+        assert!(paraphrased_count >= 25);
+        assert!(unanswerable_count >= 15);
+    }
 }
