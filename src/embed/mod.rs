@@ -1,5 +1,6 @@
 //! External HTTP embedding provider adapters (`openai-compatible` and `gemini`).
 
+mod gemini;
 mod math;
 mod openai;
 
@@ -7,9 +8,14 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::error::{Result, ZimtoniteError};
+use crate::error::Result;
 use crate::types::{ProviderAdapter, ProviderConfig};
 
+pub use gemini::{
+    estimate_embedding_cost_usd, estimate_gemini_cost_usd, validate_gemini_api_key, GeminiClient,
+    DEFAULT_GEMINI_BASE_URL, DEFAULT_GEMINI_DIMENSIONS, GEMINI_COST_PER_MILLION_TOKENS_USD,
+    GEMINI_PLACEHOLDER_API_KEY,
+};
 pub use math::{quantize_i8, truncate_and_l2_normalize};
 pub use openai::OpenAiCompatibleClient;
 
@@ -50,9 +56,7 @@ pub fn create_embed_client(cfg: &ProviderConfig) -> Result<Arc<dyn EmbeddingClie
         ProviderAdapter::OpenAiCompatible => {
             Ok(Arc::new(OpenAiCompatibleClient::new(cfg.clone())?))
         }
-        ProviderAdapter::Gemini => Err(ZimtoniteError::Config(
-            "gemini adapter is not configured".to_string(),
-        )),
+        ProviderAdapter::Gemini => Ok(Arc::new(GeminiClient::new(cfg.clone())?)),
     }
 }
 
