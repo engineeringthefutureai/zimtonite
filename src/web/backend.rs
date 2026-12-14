@@ -5,9 +5,18 @@
 //! implementations wired in Wave 3.
 
 use async_trait::async_trait;
+use bytes::Bytes;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
+use uuid::Uuid;
 
-use crate::error::Result;
-use crate::types::{BookRecord, SearchHit, SearchMode, SearchQuery, SearchResponse};
+use crate::embed::ProviderTestResult;
+use crate::error::{Result, ZimtoniteError};
+use crate::types::{
+    BookRecord, ExtractedChunk, JobProgressEvent, JobRecord, ProviderConfig, SearchHit, SearchMode,
+    SearchQuery, SearchResponse,
+};
 use crate::zim::ZimEntry;
 
 /// Resolved ZIM entry returned by [`ContentBackend::get_entry`].
@@ -43,6 +52,110 @@ pub struct ArticleInfobox {
     pub url: String,
     /// Fact key-value pairs extracted from the article infobox.
     pub rows: Vec<(String, String)>,
+}
+
+/// Metadata for an MCP bearer API token stored in SQLite (plaintext secret is never persisted).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpTokenRecord {
+    /// Token record UUID/ID.
+    pub id: String,
+    /// Human-readable label (e.g. "Claude Desktop").
+    pub name: String,
+    /// Safe display prefix (e.g. `zt_a1b2...`).
+    pub prefix: String,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Most recent usage timestamp, if any.
+    pub last_used_at: Option<DateTime<Utc>>,
+}
+
+/// Summary returned after deleting a book and its indexes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteBookReport {
+    /// Deleted book slug.
+    pub slug: String,
+    /// Total bytes reclaimed across ZIM, index files, and spool.
+    pub bytes_reclaimed: u64,
+}
+
+/// Summary returned after rescanning `zims_dir`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RescanReport {
+    /// Newly discovered books added to the catalog.
+    pub added: Vec<String>,
+    /// Existing books updated or marked stale.
+    pub updated: Vec<String>,
+}
+
+/// Entry from the Kiwix OPDS online catalog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpdsEntry {
+    /// Catalog title.
+    pub title: String,
+    /// Language code or name.
+    pub language: String,
+    /// Snapshot date (`YYYY-MM`).
+    pub snapshot_date: String,
+    /// Archive size in bytes.
+    pub size_bytes: u64,
+    /// Download URL for the `.zim` file.
+    pub download_url: String,
+}
+
+/// Side-by-side keyword vs hybrid search comparison for `/admin/debug`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DebugSearchComparison {
+    /// Keyword-only retrieval response.
+    pub keyword: SearchResponse,
+    /// Hybrid retrieval response.
+    pub hybrid: SearchResponse,
+    /// Re-extracted chunk previews keyed by `chunk_id`.
+    pub chunks: Vec<ExtractedChunk>,
+}
+
+/// Per-book disk consumption breakdown for `/admin/system`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BookDiskUsage {
+    /// Book URL slug.
+    pub slug: String,
+    /// Book title.
+    pub title: String,
+    /// ZIM file size in bytes.
+    pub zim_bytes: u64,
+    /// Tantivy + usearch index size in bytes.
+    pub index_bytes: u64,
+    /// Temporary spool bytes, if an indexing build is active.
+    pub spool_bytes: u64,
+}
+
+/// Provider health entry for `/admin/system`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderHealthSummary {
+    /// Provider ID.
+    pub id: String,
+    /// Provider display name.
+    pub name: String,
+    /// Model ID.
+    pub model: String,
+    /// Whether the provider was reachable on last check.
+    pub healthy: bool,
+    /// Last measured round-trip latency in milliseconds, if checked.
+    pub latency_ms: Option<u64>,
+    /// Optional status note.
+    pub message: Option<String>,
+}
+
+/// System health and resource usage snapshot for `/admin/system`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SystemInfo {
+    /// Crate version string.
+    pub version: String,
+    /// Process resident set size in bytes, if measurable.
+    pub memory_rss_bytes: Option<u64>,
+    /// Per-book disk breakdown.
+    pub disk_usage: Vec<BookDiskUsage>,
+    /// Embedding provider health checks.
+    pub providers: Vec<ProviderHealthSummary>,
 }
 
 /// Backend operations needed to serve `/content/{book}/{path}` and `/random/{book}`.
@@ -84,9 +197,153 @@ pub trait LibraryBackend: Send + Sync {
     }
 }
 
+/// Backend operations needed for Admin UI, auth persistence, jobs SSE, and `/api/*`.
+#[async_trait]
+pub trait AdminBackend: Send + Sync {
+    // --- Auth & Settings ---
+
+    /// Reads the stored admin Argon2 password hash from SQLite, if configured.
+    async fn get_admin_password_hash(&self) -> Result<Option<String>>;
+
+    /// Persists the admin Argon2 password hash in SQLite.
+    async fn set_admin_password_hash(&self, hash: &str) -> Result<()>;
+
+    /// Returns whether reader routes require admin authentication.
+    async fn reader_require_auth(&self) -> Result<bool>;
+
+    /// Updates the `reader_require_auth` setting.
+    async fn set_reader_require_auth(&self, required: bool) -> Result<()>;
+
+    /// Returns the configured job notification webhook URL, if any.
+    async fn webhook_url(&self) -> Result<Option<String>>;
+
+    /// Updates or clears the notification webhook URL.
+    async fn set_webhook_url(&self, url: Option<&str>) -> Result<()>;
+
+    // --- MCP API Tokens ---
+
+    /// Lists non-secret metadata for created MCP API tokens.
+    async fn list_mcp_tokens(&self) -> Result<Vec<McpTokenRecord>>;
+
+    /// Stores a newly created hashed MCP token record.
+    async fn create_mcp_token(
+        &self,
+        name: &str,
+        token_hash: &str,
+        prefix: &str,
+    ) -> Result<McpTokenRecord>;
+
+    /// Revokes an MCP token by ID. Returns `true` if a token was removed.
+    async fn revoke_mcp_token(&self, id: &str) -> Result<bool>;
+
+    /// Verifies a hashed MCP bearer token.
+    async fn verify_mcp_token_hash(&self, token_hash: &str) -> Result<bool>;
+
+    // --- Library & Books ---
+
+    /// Sets `allow_scripts` on a book and returns the updated record.
+    async fn set_allow_scripts(&self, slug: &str, allow: bool) -> Result<BookRecord>;
+
+    /// Queues or starts an indexing (or reindexing) job for a book.
+    async fn start_index_job(
+        &self,
+        slug: &str,
+        provider_id: Option<&str>,
+        reindex: bool,
+    ) -> Result<JobRecord>;
+
+    /// Deletes a book, its indexes, and its job history, returning reclaimed bytes.
+    async fn delete_book(&self, slug: &str) -> Result<DeleteBookReport>;
+
+    /// Estimates disk space that would be reclaimed by deleting `slug`.
+    async fn estimate_book_reclaim_bytes(&self, slug: &str) -> Result<u64>;
+
+    /// Rescans `zims_dir` for new or updated `.zim` files.
+    async fn rescan_zims(&self) -> Result<RescanReport>;
+
+    /// Saves an uploaded `.zim` file into `zims_dir` and registers it in the catalog.
+    async fn save_uploaded_zim(&self, filename: &str, data: Bytes) -> Result<BookRecord>;
+
+    /// Queues an OPDS / URL download job for a `.zim` archive.
+    async fn queue_opds_download(&self, url: &str, title: Option<&str>) -> Result<JobRecord>;
+
+    /// Searches or lists entries from the Kiwix OPDS catalog.
+    async fn opds_catalog(
+        &self,
+        _query: Option<&str>,
+        _language: Option<&str>,
+    ) -> Result<Vec<OpdsEntry>> {
+        Ok(Vec::new())
+    }
+
+    // --- Jobs & SSE ---
+
+    /// Lists all indexing/download jobs ordered newest first.
+    async fn list_jobs(&self) -> Result<Vec<JobRecord>>;
+
+    /// Looks up a job by UUID.
+    async fn get_job(&self, id: Uuid) -> Result<Option<JobRecord>>;
+
+    /// Pauses a running job.
+    async fn pause_job(&self, id: Uuid) -> Result<JobRecord>;
+
+    /// Resumes a paused job.
+    async fn resume_job(&self, id: Uuid) -> Result<JobRecord>;
+
+    /// Cancels a queued, running, or paused job.
+    async fn cancel_job(&self, id: Uuid) -> Result<JobRecord>;
+
+    /// Returns the plain-text job log for viewing or downloading.
+    async fn get_job_log(&self, id: Uuid) -> Result<String>;
+
+    /// Subscribes to live [`JobProgressEvent`] updates for SSE streaming.
+    fn subscribe_job_events(&self, id: Uuid) -> broadcast::Receiver<JobProgressEvent>;
+
+    // --- Providers ---
+
+    /// Lists configured embedding providers (callers must never display `api_key`).
+    async fn list_providers(&self) -> Result<Vec<ProviderConfig>>;
+
+    /// Creates or updates an embedding provider configuration.
+    async fn save_provider(&self, provider: ProviderConfig) -> Result<ProviderConfig>;
+
+    /// Deletes a provider by ID.
+    async fn delete_provider(&self, id: &str) -> Result<bool>;
+
+    /// Tests connectivity, model availability, dimensions, and latency for a provider.
+    async fn test_provider(&self, provider: &ProviderConfig) -> Result<ProviderTestResult>;
+
+    // --- Debug & System ---
+
+    /// Runs keyword and hybrid search side-by-side and re-extracts top chunks.
+    async fn debug_search(
+        &self,
+        query: &str,
+        book: Option<&str>,
+        k: usize,
+    ) -> Result<DebugSearchComparison>;
+
+    /// Returns disk, memory, provider health, and version telemetry.
+    async fn system_info(&self) -> Result<SystemInfo>;
+}
+
+/// Composite supertrait for Wave 3 concrete backends implementing all web traits.
+pub trait AppBackend: ContentBackend + LibraryBackend + AdminBackend + Send + Sync {}
+
+impl<T> AppBackend for T where T: ContentBackend + LibraryBackend + AdminBackend + Send + Sync {}
+
 /// Default placeholder backend used when no concrete storage/search services are wired yet.
-#[derive(Debug, Default)]
-pub struct StubBackend;
+#[derive(Debug)]
+pub struct StubBackend {
+    tx: broadcast::Sender<JobProgressEvent>,
+}
+
+impl Default for StubBackend {
+    fn default() -> Self {
+        let (tx, _) = broadcast::channel(16);
+        Self { tx }
+    }
+}
 
 #[async_trait]
 impl ContentBackend for StubBackend {
@@ -126,4 +383,192 @@ impl LibraryBackend for StubBackend {
             elapsed_ms: 0,
         })
     }
+}
+
+#[async_trait]
+impl AdminBackend for StubBackend {
+    async fn get_admin_password_hash(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    async fn set_admin_password_hash(&self, _hash: &str) -> Result<()> {
+        Err(ZimtoniteError::Internal(
+            "storage backend not wired".to_string(),
+        ))
+    }
+
+    async fn reader_require_auth(&self) -> Result<bool> {
+        Ok(false)
+    }
+
+    async fn set_reader_require_auth(&self, _required: bool) -> Result<()> {
+        Err(ZimtoniteError::Internal(
+            "storage backend not wired".to_string(),
+        ))
+    }
+
+    async fn webhook_url(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    async fn set_webhook_url(&self, _url: Option<&str>) -> Result<()> {
+        Err(ZimtoniteError::Internal(
+            "storage backend not wired".to_string(),
+        ))
+    }
+
+    async fn list_mcp_tokens(&self) -> Result<Vec<McpTokenRecord>> {
+        Ok(Vec::new())
+    }
+
+    async fn create_mcp_token(
+        &self,
+        _name: &str,
+        _token_hash: &str,
+        _prefix: &str,
+    ) -> Result<McpTokenRecord> {
+        Err(ZimtoniteError::Internal(
+            "storage backend not wired".to_string(),
+        ))
+    }
+
+    async fn revoke_mcp_token(&self, _id: &str) -> Result<bool> {
+        Ok(false)
+    }
+
+    async fn verify_mcp_token_hash(&self, _token_hash: &str) -> Result<bool> {
+        Ok(false)
+    }
+
+    async fn set_allow_scripts(&self, slug: &str, _allow: bool) -> Result<BookRecord> {
+        Err(ZimtoniteError::NotFound(format!("book '{slug}'")))
+    }
+
+    async fn start_index_job(
+        &self,
+        slug: &str,
+        _provider_id: Option<&str>,
+        _reindex: bool,
+    ) -> Result<JobRecord> {
+        Err(ZimtoniteError::NotFound(format!("book '{slug}'")))
+    }
+
+    async fn delete_book(&self, slug: &str) -> Result<DeleteBookReport> {
+        Err(ZimtoniteError::NotFound(format!("book '{slug}'")))
+    }
+
+    async fn estimate_book_reclaim_bytes(&self, slug: &str) -> Result<u64> {
+        Err(ZimtoniteError::NotFound(format!("book '{slug}'")))
+    }
+
+    async fn rescan_zims(&self) -> Result<RescanReport> {
+        Ok(RescanReport {
+            added: Vec::new(),
+            updated: Vec::new(),
+        })
+    }
+
+    async fn save_uploaded_zim(&self, _filename: &str, _data: Bytes) -> Result<BookRecord> {
+        Err(ZimtoniteError::Internal(
+            "storage backend not wired".to_string(),
+        ))
+    }
+
+    async fn queue_opds_download(&self, _url: &str, _title: Option<&str>) -> Result<JobRecord> {
+        Err(ZimtoniteError::Internal(
+            "storage backend not wired".to_string(),
+        ))
+    }
+
+    async fn list_jobs(&self) -> Result<Vec<JobRecord>> {
+        Ok(Vec::new())
+    }
+
+    async fn get_job(&self, _id: Uuid) -> Result<Option<JobRecord>> {
+        Ok(None)
+    }
+
+    async fn pause_job(&self, id: Uuid) -> Result<JobRecord> {
+        Err(ZimtoniteError::NotFound(format!("job '{id}'")))
+    }
+
+    async fn resume_job(&self, id: Uuid) -> Result<JobRecord> {
+        Err(ZimtoniteError::NotFound(format!("job '{id}'")))
+    }
+
+    async fn cancel_job(&self, id: Uuid) -> Result<JobRecord> {
+        Err(ZimtoniteError::NotFound(format!("job '{id}'")))
+    }
+
+    async fn get_job_log(&self, _id: Uuid) -> Result<String> {
+        Ok(String::new())
+    }
+
+    fn subscribe_job_events(&self, _id: Uuid) -> broadcast::Receiver<JobProgressEvent> {
+        self.tx.subscribe()
+    }
+
+    async fn list_providers(&self) -> Result<Vec<ProviderConfig>> {
+        Ok(Vec::new())
+    }
+
+    async fn save_provider(&self, _provider: ProviderConfig) -> Result<ProviderConfig> {
+        Err(ZimtoniteError::Internal(
+            "storage backend not wired".to_string(),
+        ))
+    }
+
+    async fn delete_provider(&self, _id: &str) -> Result<bool> {
+        Ok(false)
+    }
+
+    async fn test_provider(&self, _provider: &ProviderConfig) -> Result<ProviderTestResult> {
+        Err(ZimtoniteError::EmbeddingUnavailable(
+            "provider client not wired".to_string(),
+        ))
+    }
+
+    async fn debug_search(
+        &self,
+        _query: &str,
+        _book: Option<&str>,
+        _k: usize,
+    ) -> Result<DebugSearchComparison> {
+        Ok(DebugSearchComparison {
+            keyword: SearchResponse {
+                hits: Vec::new(),
+                mode_used: SearchMode::Keyword,
+                fallback_reason: None,
+                elapsed_ms: 0,
+            },
+            hybrid: SearchResponse {
+                hits: Vec::new(),
+                mode_used: SearchMode::Keyword,
+                fallback_reason: Some("search backend not initialized".to_string()),
+                elapsed_ms: 0,
+            },
+            chunks: Vec::new(),
+        })
+    }
+
+    async fn system_info(&self) -> Result<SystemInfo> {
+        Ok(SystemInfo {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            memory_rss_bytes: read_proc_rss_bytes(),
+            disk_usage: Vec::new(),
+            providers: Vec::new(),
+        })
+    }
+}
+
+/// Reads current process RSS memory in bytes from `/proc/self/status` on Linux.
+pub fn read_proc_rss_bytes() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb * 1024);
+        }
+    }
+    None
 }
