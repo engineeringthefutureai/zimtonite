@@ -3,6 +3,8 @@
 pub mod assets;
 pub mod backend;
 pub mod content;
+pub mod layout;
+pub mod reader;
 
 use std::sync::Arc;
 
@@ -12,16 +14,17 @@ use tower_http::trace::TraceLayer;
 
 use crate::config::Config;
 use crate::error::Result;
-use crate::web::backend::{ContentBackend, StubBackend};
+use crate::web::backend::{ContentBackend, LibraryBackend, StubBackend};
 
 /// Builds the Axum router from the configured backend services.
 pub fn build_router<B>(backend: Arc<B>) -> Router
 where
-    B: ContentBackend + 'static,
+    B: ContentBackend + LibraryBackend + 'static,
 {
     Router::new()
         .merge(assets::router())
-        .merge(content::router(backend))
+        .merge(content::router(backend.clone()))
+        .merge(reader::router(backend))
         .layer(TraceLayer::new_for_http())
 }
 
