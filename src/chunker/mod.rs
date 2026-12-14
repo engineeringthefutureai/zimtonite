@@ -1,15 +1,102 @@
 //! Deterministic HTML section chunker and pointer re-extraction.
 
+pub mod html;
+
+use std::collections::{BTreeSet, HashMap};
+
 use xxhash_rust::xxh64::xxh64;
 
 use crate::error::{Result, ZimtoniteError};
-use crate::types::{ChunkPointer, ExtractedChunk};
+use crate::types::{ChunkKind, ChunkPointer, ExtractedChunk};
+use crate::zim::{DirEntryLocation, ZimArchive};
+
+pub use html::{
+    estimate_tokens, extract_meta_refresh_target, is_disambiguation_page, is_redirect_stub,
+    MAX_CHUNK_TOKENS, MAX_TABLE_ROWS, MIN_SECTION_TOKENS,
+};
 
 /// Computes the deterministic 64-bit XXH64 hash of normalized chunk text.
 ///
 /// Used both during Stage 2 indexing and golden re-extraction verification.
 pub fn hash_chunk_text(text: &str) -> u64 {
     xxh64(text.as_bytes(), 0)
+}
+
+/// Derives a stable 64-bit `chunk_id` from a chunk's structural coordinates.
+pub fn derive_chunk_id(
+    book_id: u32,
+    entry_idx: u32,
+    section_ord: u16,
+    para_start: u16,
+    para_end: u16,
+    kind: ChunkKind,
+) -> u64 {
+    let kind_byte: u8 = match kind {
+        ChunkKind::Lead => 0,
+        ChunkKind::Section => 1,
+        ChunkKind::Infobox => 2,
+        ChunkKind::Table => 3,
+    };
+    let mut buf = [0u8; 15];
+    buf[0..4].copy_from_slice(&book_id.to_le_bytes());
+    buf[4..8].copy_from_slice(&entry_idx.to_le_bytes());
+    buf[8..10].copy_from_slice(&section_ord.to_le_bytes());
+    buf[10..12].copy_from_slice(&para_start.to_le_bytes());
+    buf[12..14].copy_from_slice(&para_end.to_le_bytes());
+    buf[14] = kind_byte;
+    xxh64(&buf, 0)
+}
+
+/// Walks ZIM directory entries (without decompressing clusters) to map each
+/// resolved target `entry_idx` to its sorted, deduplicated redirect title aliases.
+pub fn collect_title_aliases(archive: &ZimArchive) -> Result<HashMap<u32, Vec<String>>> {
+    let total = archive.entry_count();
+    let mut target_sets: HashMap<u32, BTreeSet<String>> = HashMap::new();
+
+    for idx in 0..total {
+        let Some(dir) = archive.get_dir_entry(idx)? else {
+            continue;
+        };
+        if dir.namespace != b'C' && dir.namespace != b'A' {
+            continue;
+        }
+        if !dir.is_redirect() {
+            continue;
+        }
+
+        let alias = if !dir.title.trim().is_empty() {
+            dir.title.trim().to_string()
+        } else {
+            dir.url.replace('_', " ")
+        };
+        if alias.is_empty() {
+            continue;
+        }
+
+        if let Some(target_idx) = resolve_redirect_idx(archive, idx)? {
+            target_sets.entry(target_idx).or_default().insert(alias);
+        }
+    }
+
+    Ok(target_sets
+        .into_iter()
+        .map(|(k, set)| (k, set.into_iter().collect()))
+        .collect())
+}
+
+fn resolve_redirect_idx(archive: &ZimArchive, start_idx: u32) -> Result<Option<u32>> {
+    let mut current = start_idx;
+    for _ in 0..16 {
+        let Some(dir) = archive.get_dir_entry(current)? else {
+            return Ok(None);
+        };
+        match dir.location {
+            DirEntryLocation::Redirect { target_idx } => current = target_idx,
+            DirEntryLocation::Blob { .. } => return Ok(Some(current)),
+            DirEntryLocation::Empty => return Ok(None),
+        }
+    }
+    Ok(None)
 }
 
 /// Deterministically parses article HTML into section/lead/infobox/table chunks.
@@ -19,17 +106,381 @@ pub fn chunk_article(
     title: &str,
     html: &str,
 ) -> Result<Vec<ExtractedChunk>> {
-    let _ = (book_id, entry_idx, title, html);
-    Err(ZimtoniteError::Chunker(
-        "chunk_article not yet implemented".to_string(),
-    ))
+    let sections = html::parse_and_merge_sections(title, html);
+    let mut chunks = Vec::new();
+    let article_title = title.trim().to_string();
+
+    for (ord_idx, section) in sections.into_iter().enumerate() {
+        let section_ord = u16::try_from(ord_idx).map_err(|_| {
+            ZimtoniteError::Chunker(format!("section count exceeds u16::MAX in '{title}'"))
+        })?;
+        let sep = section.separator();
+        let para_count = section.paragraphs.len();
+        let mut start = 0usize;
+
+        while start < para_count {
+            let mut end = start + 1;
+            let mut running_chars = section.paragraphs[start].chars().count();
+            let mut running_words = section.paragraphs[start].split_whitespace().count();
+            let sep_len = sep.len();
+
+            while end < para_count {
+                let next_chars = section.paragraphs[end].chars().count();
+                let next_words = section.paragraphs[end].split_whitespace().count();
+                let cand_chars = running_chars + sep_len + next_chars;
+                let cand_words = running_words + next_words;
+                let cand_tokens = (cand_words.saturating_mul(4))
+                    .div_ceil(3)
+                    .max(cand_chars.div_ceil(4))
+                    .min(usize::from(u16::MAX));
+                if cand_tokens <= MAX_CHUNK_TOKENS {
+                    running_chars = cand_chars;
+                    running_words = cand_words;
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+
+            let text = section.paragraphs[start..end].join(sep);
+            let tokens = estimate_tokens(&text);
+            let text_hash = hash_chunk_text(&text);
+
+            let para_start = u16::try_from(start).map_err(|_| {
+                ZimtoniteError::Chunker(format!("paragraph index exceeds u16::MAX in '{title}'"))
+            })?;
+            let para_end = u16::try_from(end).map_err(|_| {
+                ZimtoniteError::Chunker(format!("paragraph index exceeds u16::MAX in '{title}'"))
+            })?;
+
+            let chunk_id = derive_chunk_id(
+                book_id,
+                entry_idx,
+                section_ord,
+                para_start,
+                para_end,
+                section.kind,
+            );
+
+            chunks.push(ExtractedChunk {
+                pointer: ChunkPointer {
+                    chunk_id,
+                    book_id,
+                    entry_idx,
+                    section_ord,
+                    para_start,
+                    para_end,
+                    kind: section.kind,
+                    tokens,
+                    text_hash,
+                },
+                title: article_title.clone(),
+                section_title: section.section_title.clone(),
+                anchor: section.anchor.clone(),
+                breadcrumbs: section.breadcrumbs.clone(),
+                text,
+            });
+
+            if end >= para_count {
+                break;
+            }
+            // Overlap by one paragraph when a chunk spans at least two paragraphs.
+            start = if end - start > 1 { end - 1 } else { end };
+        }
+    }
+
+    Ok(chunks)
 }
 
 /// Re-extracts a single chunk from article HTML using a stored [`ChunkPointer`]
 /// and verifies its `text_hash`.
 pub fn reextract_chunk(pointer: &ChunkPointer, title: &str, html: &str) -> Result<ExtractedChunk> {
-    let _ = (pointer, title, html);
-    Err(ZimtoniteError::Chunker(
-        "reextract_chunk not yet implemented".to_string(),
-    ))
+    let sections = html::parse_and_merge_sections(title, html);
+    let section = sections
+        .get(usize::from(pointer.section_ord))
+        .ok_or_else(|| {
+            ZimtoniteError::Chunker(format!(
+                "section_ord {} out of range (parsed {} sections) for '{}'",
+                pointer.section_ord,
+                sections.len(),
+                title
+            ))
+        })?;
+
+    if section.kind != pointer.kind {
+        return Err(ZimtoniteError::Chunker(format!(
+            "chunk kind mismatch at section_ord {}: expected {}, got {}",
+            pointer.section_ord, pointer.kind, section.kind
+        )));
+    }
+
+    let p_start = usize::from(pointer.para_start);
+    let p_end = usize::from(pointer.para_end);
+    if p_start >= p_end || p_end > section.paragraphs.len() {
+        return Err(ZimtoniteError::Chunker(format!(
+            "paragraph range [{p_start}..{p_end}) out of bounds (section has {} paragraphs) for '{title}'",
+            section.paragraphs.len()
+        )));
+    }
+
+    let text = section.paragraphs[p_start..p_end].join(section.separator());
+    let actual_hash = hash_chunk_text(&text);
+    if actual_hash != pointer.text_hash {
+        return Err(ZimtoniteError::Chunker(format!(
+            "text_hash mismatch for '{title}' section_ord {} [{p_start}..{p_end}): expected {:#018x}, got {actual_hash:#018x}",
+            pointer.section_ord, pointer.text_hash
+        )));
+    }
+
+    Ok(ExtractedChunk {
+        pointer: *pointer,
+        title: title.trim().to_string(),
+        section_title: section.section_title.clone(),
+        anchor: section.anchor.clone(),
+        breadcrumbs: section.breadcrumbs.clone(),
+        text,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn long_paragraph(seed: &str, words: usize) -> String {
+        (0..words)
+            .map(|i| format!("{seed}_{i}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[test]
+    fn test_chunker_strips_noise_drops_boilerplate_and_splits_with_overlap() {
+        let p1 = long_paragraph("lead", 60);
+        let s1_p = long_paragraph("short", 20); // < 100 tokens, merges forward
+        let s2_p1 = long_paragraph("alpha", 140);
+        let s2_p2 = long_paragraph("beta", 140);
+        let s2_p3 = long_paragraph("gamma", 140);
+
+        let html = format!(
+            r##"<!DOCTYPE html>
+            <html><body><div class="mw-parser-output">
+              <div role="note" class="hatnote">For other uses, see Foo (disambiguation).</div>
+              <table class="infobox"><tbody>
+                <tr><th colspan="2" class="infobox-above">Test Subject</th></tr>
+                <tr><th scope="row">Founded</th><td>1999<sup class="reference"><a href="#cite_note-1">[1]</a></sup></td></tr>
+                <tr><th scope="row">Location</th><td>Seattle<span style="display:none">hidden</span></td></tr>
+              </tbody></table>
+              <p>{p1}<sup class="mw-ref reference">[2]</sup></p>
+              <h2 id="Brief_note"><span class="mw-editsection">[edit]</span>Brief note</h2>
+              <p>{s1_p}</p>
+              <h2 id="Main_history">Main history</h2>
+              <p>{s2_p1}</p>
+              <p>{s2_p2}</p>
+              <p>{s2_p3}</p>
+              <h3 id="Small_data">Small data</h3>
+              <table class="wikitable">
+                <tr><th>Year</th><th>Count</th></tr>
+                <tr><td>2020</td><td>10</td></tr>
+                <tr><td>2021</td><td>20</td></tr>
+              </table>
+              <h2 id="References">References</h2>
+              <p>Should be dropped completely.</p>
+              <h2 id="External_links">External links</h2>
+              <ul><li>Should also be dropped.</li></ul>
+            </div></body></html>"##
+        );
+
+        let chunks = chunk_article(1, 42, "Test Subject", &html).unwrap();
+        assert!(!chunks.is_empty());
+
+        // Verify infobox extraction.
+        let infobox = chunks
+            .iter()
+            .find(|c| c.pointer.kind == ChunkKind::Infobox)
+            .expect("missing infobox chunk");
+        assert!(infobox.text.contains("Founded: 1999"));
+        assert!(infobox.text.contains("Location: Seattle"));
+        assert!(!infobox.text.contains("hidden"));
+        assert!(!infobox.text.contains("[1]"));
+
+        // Verify Lead chunk ("Introduction") strips hatnote and citation markers.
+        let lead = chunks
+            .iter()
+            .find(|c| c.pointer.kind == ChunkKind::Lead)
+            .expect("missing lead chunk");
+        assert_eq!(lead.section_title, "Introduction");
+        assert!(!lead.text.contains("For other uses"));
+        assert!(!lead.text.contains("[2]"));
+
+        // Verify boilerplate sections were dropped.
+        for c in &chunks {
+            assert_ne!(c.section_title, "References");
+            assert_ne!(c.section_title, "External links");
+            assert!(!c.text.contains("Should be dropped"));
+            assert!(!c.text.contains("Should also be dropped"));
+        }
+
+        // Verify short section merged into "Main history" and split with 1-paragraph overlap.
+        let main_chunks: Vec<&ExtractedChunk> = chunks
+            .iter()
+            .filter(|c| c.pointer.kind == ChunkKind::Section && c.section_title == "Main history")
+            .collect();
+        assert!(
+            main_chunks.len() >= 2,
+            "expected Main history to split into >= 2 chunks, got {}",
+            main_chunks.len()
+        );
+        assert!(main_chunks[0].text.contains("short_0"));
+        assert_eq!(main_chunks[0].anchor.as_deref(), Some("Main_history"));
+        assert_eq!(
+            main_chunks[0].breadcrumbs,
+            vec!["Test Subject", "Main history"]
+        );
+        // Check 1-paragraph overlap between adjacent split windows.
+        assert_eq!(
+            main_chunks[1].pointer.para_start + 1,
+            main_chunks[0].pointer.para_end
+        );
+
+        // Verify small table (<= 20 rows) was flattened.
+        let table = chunks
+            .iter()
+            .find(|c| c.pointer.kind == ChunkKind::Table)
+            .expect("missing table chunk");
+        assert!(table.text.contains("Year | Count"));
+        assert!(table.text.contains("2020 | 10"));
+
+        // Verify every single chunk re-extracts identically and verifies text_hash.
+        for chunk in &chunks {
+            let re = reextract_chunk(&chunk.pointer, "Test Subject", &html).unwrap();
+            assert_eq!(re.text, chunk.text);
+            assert_eq!(re.pointer.text_hash, chunk.pointer.text_hash);
+            assert_eq!(re.section_title, chunk.section_title);
+            assert_eq!(re.breadcrumbs, chunk.breadcrumbs);
+        }
+
+        // Verify hash mismatch detection.
+        let mut tampered = chunks[0].pointer;
+        tampered.text_hash ^= 0xffff;
+        assert!(reextract_chunk(&tampered, "Test Subject", &html).is_err());
+    }
+
+    #[test]
+    fn test_skips_large_tables_disambiguation_and_redirect_stubs() {
+        let mut rows = String::new();
+        for i in 0..25 {
+            rows.push_str(&format!("<tr><td>Row {i}</td><td>Val {i}</td></tr>"));
+        }
+        let html = format!(
+            "<div class=\"mw-parser-output\"><p>Intro text.</p><table class=\"wikitable\">{rows}</table></div>"
+        );
+        let chunks = chunk_article(1, 1, "Big Table", &html).unwrap();
+        assert!(!chunks.iter().any(|c| c.pointer.kind == ChunkKind::Table));
+
+        let disambig_html = r#"<div class="mw-parser-output"><p><b>Mercury</b> may refer to:</p><ul><li>Mercury (planet)</li></ul></div>"#;
+        assert!(chunk_article(1, 2, "Mercury", disambig_html)
+            .unwrap()
+            .is_empty());
+        assert!(
+            chunk_article(1, 3, "Mercury (disambiguation)", "<p>Anything</p>")
+                .unwrap()
+                .is_empty()
+        );
+
+        let redirect_html = r#"<html><head><meta http-equiv="refresh" content="0;URL='./Elvis_Presley'"></head></html>"#;
+        assert!(is_redirect_stub(redirect_html));
+        assert_eq!(
+            extract_meta_refresh_target(redirect_html).as_deref(),
+            Some("./Elvis_Presley")
+        );
+        assert!(chunk_article(1, 4, "Elvis", redirect_html)
+            .unwrap()
+            .is_empty());
+    }
+
+    fn locate_real_test_zim() -> Option<PathBuf> {
+        if let Ok(env_path) = std::env::var("ZIMTONITE_TEST_ZIM") {
+            let p = PathBuf::from(env_path);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+        let local = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("zims/wikipedia_en_100_full_2026-11.zim");
+        if local.exists() {
+            return Some(local);
+        }
+        let shared = PathBuf::from(
+            "/home/kiryl/agy-workspace/zimtonite/zims/wikipedia_en_100_full_2026-11.zim",
+        );
+        if shared.exists() {
+            return Some(shared);
+        }
+        None
+    }
+
+    #[test]
+    fn test_golden_determinism_on_real_wikipedia_zim() {
+        let Some(zim_path) = locate_real_test_zim() else {
+            eprintln!("skipping golden chunker test: test ZIM not found");
+            return;
+        };
+
+        let archive = ZimArchive::open(&zim_path).unwrap();
+
+        // Collect redirect aliases across all 52,402 entries without cluster decompression.
+        let aliases = collect_title_aliases(&archive).unwrap();
+        let elvis = archive.get_entry_by_url("Elvis_Presley").unwrap().unwrap();
+        let elvis_aliases = aliases
+            .get(&elvis.entry_idx)
+            .expect("Elvis_Presley should have redirect aliases");
+        assert!(
+            elvis_aliases
+                .iter()
+                .any(|a| a.contains("Hands Off") || a == "Elvis"),
+            "unexpected Elvis aliases: {elvis_aliases:?}"
+        );
+
+        // Golden determinism across multiple real articles.
+        for url in [
+            "Elvis_Presley",
+            "Michael_Jackson",
+            "Animal",
+            "List_of_presidents_of_the_United_States",
+        ] {
+            let entry = archive.get_entry_by_url(url).unwrap().unwrap();
+            let html = std::str::from_utf8(&entry.data).unwrap();
+
+            let pass1 = chunk_article(1, entry.entry_idx, &entry.title, html).unwrap();
+            let pass2 = chunk_article(1, entry.entry_idx, &entry.title, html).unwrap();
+            assert!(!pass1.is_empty(), "expected chunks for {url}");
+            assert_eq!(pass1, pass2, "non-deterministic chunking on {url}");
+
+            for (idx, chunk) in pass1.iter().enumerate() {
+                assert!(
+                    !chunk.text.contains("/* start https://"),
+                    "TemplateStyles CSS leaked into chunk in {url}"
+                );
+                let check_reextract = url == "Animal"
+                    || chunk.pointer.kind != ChunkKind::Section
+                    || idx < 4
+                    || idx + 2 >= pass1.len()
+                    || idx % 20 == 0;
+                if check_reextract {
+                    let reextracted = reextract_chunk(&chunk.pointer, &entry.title, html).unwrap();
+                    assert_eq!(reextracted, *chunk);
+                }
+            }
+        }
+
+        // Verify redirect stub in real ZIM is skipped cleanly.
+        let stub = archive
+            .get_entry_by_url("Leftwinger_(disambiguation)")
+            .unwrap()
+            .unwrap();
+        let stub_html = std::str::from_utf8(&stub.data).unwrap();
+        let stub_chunks = chunk_article(1, stub.entry_idx, &stub.title, stub_html).unwrap();
+        assert!(stub_chunks.is_empty());
+    }
 }

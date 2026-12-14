@@ -1,0 +1,760 @@
+//! HTML DOM parsing, noise stripping, section splitting, and table/infobox flattening.
+
+use scraper::{ElementRef, Html, Node, Selector};
+
+use crate::types::ChunkKind;
+
+/// Maximum tokens per narrative chunk before splitting at paragraph boundaries.
+pub const MAX_CHUNK_TOKENS: usize = 500;
+
+/// Minimum tokens for a body section before merging forward into the next sibling section.
+pub const MIN_SECTION_TOKENS: usize = 100;
+
+/// Maximum number of rows for a data table to be flattened into a `ChunkKind::Table` chunk.
+pub const MAX_TABLE_ROWS: usize = 20;
+
+/// Heading titles (lowercased) for trailing/boilerplate sections dropped during chunking.
+const DROPPED_SECTION_TITLES: &[&str] = &[
+    "references",
+    "notes",
+    "external links",
+    "further reading",
+    "see also",
+    "bibliography",
+    "sources",
+];
+
+/// Intermediate deterministic section structure prior to window splitting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSection {
+    pub kind: ChunkKind,
+    pub section_title: String,
+    pub anchor: Option<String>,
+    pub breadcrumbs: Vec<String>,
+    pub paragraphs: Vec<String>,
+}
+
+impl ParsedSection {
+    pub fn separator(&self) -> &'static str {
+        match self.kind {
+            ChunkKind::Infobox | ChunkKind::Table => "\n",
+            ChunkKind::Lead | ChunkKind::Section => "\n\n",
+        }
+    }
+}
+
+/// Deterministically estimates token count for normalized chunk text.
+pub fn estimate_tokens(text: &str) -> u16 {
+    let chars = text.chars().count();
+    if chars == 0 {
+        return 0;
+    }
+    let words = text.split_whitespace().count();
+    let word_est = (words.saturating_mul(4)).div_ceil(3);
+    let char_est = chars.div_ceil(4);
+    word_est.max(char_est).min(usize::from(u16::MAX)) as u16
+}
+
+/// Returns `true` if the HTML is a redirect stub using `<meta http-equiv="refresh">`.
+pub fn is_redirect_stub(html: &str) -> bool {
+    extract_meta_refresh_target(html).is_some()
+}
+
+/// Extracts the target URL from a `<meta http-equiv="refresh" content="0;URL='...'">` tag.
+pub fn extract_meta_refresh_target(html: &str) -> Option<String> {
+    let doc = Html::parse_document(html);
+    let sel = Selector::parse("meta[http-equiv]").ok()?;
+    for el in doc.select(&sel) {
+        let Some(equiv) = el.value().attr("http-equiv") else {
+            continue;
+        };
+        if !equiv.eq_ignore_ascii_case("refresh") {
+            continue;
+        }
+        let Some(content) = el.value().attr("content") else {
+            continue;
+        };
+        let lower = content.to_ascii_lowercase();
+        if let Some(pos) = lower.find("url=") {
+            let raw = content[pos + 4..].trim();
+            let unquoted = raw.trim_matches(|c| c == '\'' || c == '"').trim();
+            if !unquoted.is_empty() {
+                return Some(unquoted.to_string());
+            }
+        }
+        return Some(String::new());
+    }
+    None
+}
+
+/// Returns `true` if the article represents a Wikipedia/MediaWiki disambiguation page.
+pub fn is_disambiguation_page(title: &str, html: &str) -> bool {
+    if title.to_ascii_lowercase().contains("(disambiguation)") {
+        return true;
+    }
+
+    let doc = Html::parse_document(html);
+    if let Ok(sel) = Selector::parse("#disambigbox, .dmbox, .disambiguation, #disambig") {
+        if doc.select(&sel).next().is_some() {
+            return true;
+        }
+    }
+
+    if let Ok(sel) = Selector::parse("p") {
+        for p in doc.select(&sel).take(3) {
+            let text = clean_element_text(p).to_ascii_lowercase();
+            if text.contains("may refer to:")
+                || text.contains("may also refer to:")
+                || text.contains("can refer to:")
+            {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// Parses article HTML into merged, non-empty sections in deterministic order.
+pub fn parse_and_merge_sections(title: &str, html: &str) -> Vec<ParsedSection> {
+    if is_redirect_stub(html) || is_disambiguation_page(title, html) {
+        return Vec::new();
+    }
+
+    let doc = Html::parse_document(html);
+    let root = find_content_root(&doc);
+
+    let mut walker = DomSectionWalker {
+        article_title: title.trim().to_string(),
+        heading_stack: Vec::new(),
+        dropped_at_level: None,
+        sections: Vec::new(),
+        current_narrative: Some(ParsedSection {
+            kind: ChunkKind::Lead,
+            section_title: "Introduction".to_string(),
+            anchor: None,
+            breadcrumbs: vec![title.trim().to_string()],
+            paragraphs: Vec::new(),
+        }),
+    };
+
+    if let Some(root_el) = root {
+        walker.walk_children(root_el);
+    }
+    walker.finish()
+}
+
+fn find_content_root(doc: &Html) -> Option<ElementRef<'_>> {
+    for selector_str in [
+        "div.mw-parser-output",
+        "#mw-content-text",
+        "main#content",
+        "main",
+        "article",
+        "body",
+    ] {
+        if let Ok(sel) = Selector::parse(selector_str) {
+            if let Some(el) = doc.select(&sel).next() {
+                return Some(el);
+            }
+        }
+    }
+    Some(doc.root_element())
+}
+
+struct DomSectionWalker {
+    article_title: String,
+    heading_stack: Vec<(u8, String)>,
+    dropped_at_level: Option<u8>,
+    sections: Vec<ParsedSection>,
+    current_narrative: Option<ParsedSection>,
+}
+
+impl DomSectionWalker {
+    fn flush_current_narrative(&mut self) {
+        if let Some(sec) = self.current_narrative.take() {
+            if !sec.paragraphs.is_empty() {
+                self.sections.push(sec);
+            }
+        }
+    }
+
+    fn current_breadcrumbs(&self) -> Vec<String> {
+        let mut crumbs = Vec::with_capacity(1 + self.heading_stack.len());
+        if !self.article_title.is_empty() {
+            crumbs.push(self.article_title.clone());
+        }
+        for (_, h) in &self.heading_stack {
+            crumbs.push(h.clone());
+        }
+        crumbs
+    }
+
+    fn walk_children(&mut self, parent: ElementRef<'_>) {
+        for child in parent.children() {
+            if let Some(el) = ElementRef::wrap(child) {
+                self.visit_element(el);
+            }
+        }
+    }
+
+    fn visit_element(&mut self, el: ElementRef<'_>) {
+        if should_skip_element(el) {
+            return;
+        }
+
+        let tag = el.value().name();
+        match tag {
+            "h2" | "h3" | "h4" => {
+                let level = match tag {
+                    "h2" => 2,
+                    "h3" => 3,
+                    _ => 4,
+                };
+                self.handle_heading(el, level);
+            }
+            "table" => {
+                self.handle_table(el);
+            }
+            "p" | "blockquote" | "pre" => {
+                if self.dropped_at_level.is_none() {
+                    let text = clean_element_text(el);
+                    self.push_narrative_paragraph(text);
+                }
+            }
+            "ul" | "ol" => {
+                if self.dropped_at_level.is_none() {
+                    let text = extract_list_text(el);
+                    self.push_narrative_paragraph(text);
+                }
+            }
+            "dl" => {
+                if self.dropped_at_level.is_none() {
+                    let text = extract_dl_text(el);
+                    self.push_narrative_paragraph(text);
+                }
+            }
+            _ => {
+                self.walk_children(el);
+            }
+        }
+    }
+
+    fn push_narrative_paragraph(&mut self, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(sec) = self.current_narrative.as_mut() {
+            sec.paragraphs.push(text);
+        }
+    }
+
+    fn handle_heading(&mut self, el: ElementRef<'_>, level: u8) {
+        let heading_text = clean_element_text(el);
+        if heading_text.is_empty() {
+            return;
+        }
+
+        if let Some(dropped_lvl) = self.dropped_at_level {
+            if level > dropped_lvl {
+                return;
+            }
+            self.dropped_at_level = None;
+        }
+
+        self.flush_current_narrative();
+
+        while let Some((top_lvl, _)) = self.heading_stack.last() {
+            if *top_lvl >= level {
+                self.heading_stack.pop();
+            } else {
+                break;
+            }
+        }
+
+        if is_dropped_section_title(&heading_text) {
+            self.dropped_at_level = Some(level);
+            return;
+        }
+
+        self.heading_stack.push((level, heading_text.clone()));
+        let anchor = extract_heading_anchor(el, &heading_text);
+        let breadcrumbs = self.current_breadcrumbs();
+
+        self.current_narrative = Some(ParsedSection {
+            kind: ChunkKind::Section,
+            section_title: heading_text,
+            anchor,
+            breadcrumbs,
+            paragraphs: Vec::new(),
+        });
+    }
+
+    fn handle_table(&mut self, el: ElementRef<'_>) {
+        if self.dropped_at_level.is_some() {
+            return;
+        }
+
+        if is_infobox_table(el) {
+            if let Some(infobox) = extract_infobox_section(&self.article_title, el) {
+                self.sections.push(infobox);
+            }
+            return;
+        }
+
+        if is_layout_or_nav_table(el) {
+            return;
+        }
+
+        let section_title = self
+            .current_narrative
+            .as_ref()
+            .map(|s| s.section_title.clone())
+            .unwrap_or_else(|| "Table".to_string());
+        let current_anchor = self
+            .current_narrative
+            .as_ref()
+            .and_then(|s| s.anchor.clone());
+        let breadcrumbs = self.current_breadcrumbs();
+
+        if let Some(table_sec) =
+            extract_data_table_section(el, &section_title, current_anchor, breadcrumbs)
+        {
+            self.sections.push(table_sec);
+        }
+    }
+
+    fn finish(mut self) -> Vec<ParsedSection> {
+        self.flush_current_narrative();
+        merge_short_sections(self.sections)
+    }
+}
+
+/// Merges `ChunkKind::Section` sections under `MIN_SECTION_TOKENS` forward into the next
+/// `ChunkKind::Section` sibling, preserving `Lead`, `Infobox`, and `Table` boundaries.
+fn merge_short_sections(sections: Vec<ParsedSection>) -> Vec<ParsedSection> {
+    let mut out: Vec<ParsedSection> = Vec::with_capacity(sections.len());
+    let mut pending_paras: Vec<String> = Vec::new();
+
+    for mut sec in sections {
+        if sec.kind == ChunkKind::Section {
+            if !pending_paras.is_empty() {
+                let mut combined = std::mem::take(&mut pending_paras);
+                combined.extend(sec.paragraphs);
+                sec.paragraphs = combined;
+            }
+            let combined_text = sec.paragraphs.join(sec.separator());
+            if usize::from(estimate_tokens(&combined_text)) < MIN_SECTION_TOKENS {
+                pending_paras = sec.paragraphs;
+            } else {
+                out.push(sec);
+            }
+        } else {
+            out.push(sec);
+        }
+    }
+
+    if !pending_paras.is_empty() {
+        // No subsequent Section sibling existed; keep as a Section on its own or attach to last Section.
+        if let Some(last_sec) = out.iter_mut().rev().find(|s| s.kind == ChunkKind::Section) {
+            last_sec.paragraphs.extend(pending_paras);
+        } else {
+            out.push(ParsedSection {
+                kind: ChunkKind::Section,
+                section_title: "Details".to_string(),
+                anchor: None,
+                breadcrumbs: vec!["Details".to_string()],
+                paragraphs: pending_paras,
+            });
+        }
+    }
+
+    out
+}
+
+fn is_dropped_section_title(title: &str) -> bool {
+    let lower = title.trim().to_ascii_lowercase();
+    DROPPED_SECTION_TITLES.iter().any(|&d| lower == d)
+}
+
+fn extract_heading_anchor(el: ElementRef<'_>, heading_text: &str) -> Option<String> {
+    if let Some(id) = el.value().attr("id") {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+
+    if let Ok(sel) = Selector::parse(".mw-headline[id], span[id]") {
+        for span in el.select(&sel) {
+            if let Some(id) = span.value().attr("id") {
+                let trimmed = id.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+
+    let slug = heading_text.trim().replace(' ', "_");
+    (!slug.is_empty()).then_some(slug)
+}
+
+fn has_class(el: ElementRef<'_>, target: &str) -> bool {
+    el.value().classes().any(|c| c.eq_ignore_ascii_case(target))
+}
+
+fn has_any_class(el: ElementRef<'_>, targets: &[&str]) -> bool {
+    el.value()
+        .classes()
+        .any(|c| targets.iter().any(|t| c.eq_ignore_ascii_case(t)))
+}
+
+fn is_hidden_inline(el: ElementRef<'_>) -> bool {
+    if el.value().attr("hidden").is_some() {
+        return true;
+    }
+    if let Some(style) = el.value().attr("style") {
+        let compact: String = style
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if compact.contains("display:none") {
+            return true;
+        }
+    }
+    false
+}
+
+fn should_skip_element(el: ElementRef<'_>) -> bool {
+    let tag = el.value().name();
+    if matches!(
+        tag,
+        "script" | "style" | "noscript" | "template" | "svg" | "figure"
+    ) {
+        return true;
+    }
+
+    if is_hidden_inline(el) {
+        return true;
+    }
+
+    if matches!(
+        el.value().attr("id"),
+        Some("toc" | "catlinks" | "siteSub" | "contentSub")
+    ) {
+        return true;
+    }
+
+    if has_any_class(
+        el,
+        &[
+            "reference",
+            "mw-ref",
+            "mw-references-wrap",
+            "references",
+            "reflist",
+            "refbegin",
+            "navbox",
+            "navbox-inner",
+            "navbox-subgroup",
+            "vertical-navbox",
+            "hatnote",
+            "mw-editsection",
+            "mw-editsection-like",
+            "ambox",
+            "tmbox",
+            "ombox",
+            "cmbox",
+            "fmbox",
+            "mbox-small",
+            "sisterproject",
+            "noprint",
+            "mw-empty-elt",
+            "toc",
+            "shortdescription",
+            "metadata",
+            "catlinks",
+            "thumb",
+        ],
+    ) {
+        return true;
+    }
+
+    false
+}
+
+fn is_infobox_table(el: ElementRef<'_>) -> bool {
+    has_any_class(el, &["infobox", "infobox_v3"])
+        && !has_any_class(el, &["navbox", "navbox-inner", "navbox-subgroup"])
+}
+
+fn is_layout_or_nav_table(el: ElementRef<'_>) -> bool {
+    if el.value().attr("role") == Some("presentation") {
+        return true;
+    }
+    has_any_class(
+        el,
+        &[
+            "navbox",
+            "navbox-inner",
+            "navbox-subgroup",
+            "vertical-navbox",
+            "metadata",
+            "toc",
+            "ambox",
+            "tmbox",
+            "ombox",
+            "cmbox",
+            "fmbox",
+            "col-begin",
+        ],
+    )
+}
+
+fn extract_infobox_section(article_title: &str, table: ElementRef<'_>) -> Option<ParsedSection> {
+    let mut lines = Vec::new();
+    let mut infobox_title = String::new();
+
+    let tr_sel = Selector::parse("tr").ok()?;
+    for tr in table.select(&tr_sel) {
+        if let Some(parent_tbl) = nearest_ancestor_table(tr) {
+            if parent_tbl.id() != table.id() && !has_class(parent_tbl, "infobox-subbox") {
+                continue;
+            }
+        }
+        let cells: Vec<ElementRef<'_>> = tr
+            .children()
+            .filter_map(ElementRef::wrap)
+            .filter(|c| matches!(c.value().name(), "th" | "td"))
+            .collect();
+
+        if cells.is_empty() {
+            continue;
+        }
+
+        if cells.len() == 1 {
+            let cell = cells[0];
+            if has_any_class(cell, &["infobox-image", "infobox-caption"]) {
+                continue;
+            }
+            let text = clean_cell_text(cell);
+            if text.is_empty() {
+                continue;
+            }
+            if infobox_title.is_empty() && has_class(cell, "infobox-above") {
+                infobox_title = text;
+            } else if has_class(cell, "infobox-header") {
+                lines.push(format!("[{text}]"));
+            }
+            continue;
+        }
+
+        if cells.len() >= 2 && cells[0].value().name() == "th" {
+            let key = clean_cell_text(cells[0]);
+            let value = cells[1..]
+                .iter()
+                .map(|c| clean_cell_text(*c))
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("; ");
+            if !key.is_empty() && !value.is_empty() {
+                lines.push(format!("{key}: {value}"));
+            }
+        }
+    }
+
+    if lines.is_empty() {
+        return None;
+    }
+
+    let section_title = if infobox_title.is_empty() {
+        "Infobox".to_string()
+    } else {
+        format!("Infobox: {infobox_title}")
+    };
+    let anchor = table
+        .value()
+        .attr("id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut breadcrumbs = Vec::new();
+    if !article_title.trim().is_empty() {
+        breadcrumbs.push(article_title.trim().to_string());
+    }
+    breadcrumbs.push(section_title.clone());
+
+    Some(ParsedSection {
+        kind: ChunkKind::Infobox,
+        section_title,
+        anchor,
+        breadcrumbs,
+        paragraphs: lines,
+    })
+}
+
+fn extract_data_table_section(
+    table: ElementRef<'_>,
+    parent_section_title: &str,
+    parent_anchor: Option<String>,
+    breadcrumbs: Vec<String>,
+) -> Option<ParsedSection> {
+    let tr_sel = Selector::parse("tr").ok()?;
+    let direct_rows: Vec<ElementRef<'_>> = table
+        .select(&tr_sel)
+        .filter(|tr| nearest_ancestor_table(*tr).map(|t| t.id()) == Some(table.id()))
+        .collect();
+
+    if direct_rows.is_empty() || direct_rows.len() > MAX_TABLE_ROWS {
+        return None;
+    }
+
+    let mut lines = Vec::new();
+    if let Ok(cap_sel) = Selector::parse("caption") {
+        if let Some(cap) = table.select(&cap_sel).next() {
+            let cap_text = clean_cell_text(cap);
+            if !cap_text.is_empty() {
+                lines.push(cap_text);
+            }
+        }
+    }
+
+    for tr in direct_rows {
+        let cells: Vec<String> = tr
+            .children()
+            .filter_map(ElementRef::wrap)
+            .filter(|c| matches!(c.value().name(), "th" | "td"))
+            .map(clean_cell_text)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !cells.is_empty() {
+            lines.push(cells.join(" | "));
+        }
+    }
+
+    if lines.is_empty() {
+        return None;
+    }
+
+    let anchor = table
+        .value()
+        .attr("id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or(parent_anchor);
+
+    let section_title = format!("{parent_section_title} (Table)");
+    Some(ParsedSection {
+        kind: ChunkKind::Table,
+        section_title,
+        anchor,
+        breadcrumbs,
+        paragraphs: lines,
+    })
+}
+
+fn nearest_ancestor_table(el: ElementRef<'_>) -> Option<ElementRef<'_>> {
+    let mut cur = el.parent();
+    while let Some(node) = cur {
+        if let Some(parent_el) = ElementRef::wrap(node) {
+            if parent_el.value().name() == "table" {
+                return Some(parent_el);
+            }
+        }
+        cur = node.parent();
+    }
+    None
+}
+
+fn extract_list_text(el: ElementRef<'_>) -> String {
+    let mut items = Vec::new();
+    for child in el.children() {
+        if let Some(li) = ElementRef::wrap(child) {
+            if li.value().name() == "li" && !should_skip_element(li) {
+                let item = clean_element_text(li);
+                if !item.is_empty() {
+                    items.push(format!("- {item}"));
+                }
+            }
+        }
+    }
+    items.join("\n")
+}
+
+fn extract_dl_text(el: ElementRef<'_>) -> String {
+    let mut parts = Vec::new();
+    for child in el.children() {
+        if let Some(item) = ElementRef::wrap(child) {
+            if matches!(item.value().name(), "dt" | "dd") && !should_skip_element(item) {
+                let txt = clean_element_text(item);
+                if !txt.is_empty() {
+                    parts.push(txt);
+                }
+            }
+        }
+    }
+    parts.join("\n")
+}
+
+fn clean_element_text(el: ElementRef<'_>) -> String {
+    let mut buf = String::new();
+    collect_text_recursive(el, &mut buf, " ");
+    normalize_whitespace(&buf)
+}
+
+fn clean_cell_text(el: ElementRef<'_>) -> String {
+    let mut buf = String::new();
+    collect_text_recursive(el, &mut buf, ", ");
+    normalize_whitespace(&buf)
+}
+
+fn collect_text_recursive(el: ElementRef<'_>, out: &mut String, br_sep: &str) {
+    if should_skip_element(el) {
+        return;
+    }
+    let tag = el.value().name();
+    if tag == "br" {
+        if !out.ends_with(br_sep) && !out.is_empty() {
+            out.push_str(br_sep);
+        }
+        return;
+    }
+    let needs_sep = matches!(tag, "div" | "p" | "li" | "tr" | "dt" | "dd");
+    if needs_sep && !out.is_empty() && !out.ends_with(char::is_whitespace) {
+        out.push(' ');
+    }
+    for child in el.children() {
+        match child.value() {
+            Node::Text(t) => {
+                out.push_str(t.as_ref());
+            }
+            Node::Element(_) => {
+                if let Some(child_el) = ElementRef::wrap(child) {
+                    collect_text_recursive(child_el, out, br_sep);
+                }
+            }
+            _ => {}
+        }
+    }
+    if needs_sep && !out.is_empty() && !out.ends_with(char::is_whitespace) {
+        out.push(' ');
+    }
+}
+
+fn normalize_whitespace(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for word in raw.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    // Clean dangling commas produced by empty <br>-separated segments in infobox cells.
+    out.replace(" , ", ", ")
+        .trim()
+        .trim_end_matches(',')
+        .trim()
+        .to_string()
+}
