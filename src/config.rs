@@ -1,0 +1,377 @@
+//! CLI parsing and startup configuration for Zimtonite.
+
+use std::fmt;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use clap::{Args, Parser, Subcommand};
+use serde::Deserialize;
+
+use crate::error::{Result, ZimtoniteError};
+use crate::types::SearchMode;
+
+/// Default HTTP bind address for `zimtonite serve`.
+pub const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8080";
+
+/// Top-level Zimtonite CLI.
+#[derive(Debug, Parser)]
+#[command(
+    name = "zimtonite",
+    version,
+    about = "Single-binary ZIM knowledge server with section-level hybrid search, Web UI, and MCP"
+)]
+pub struct Cli {
+    /// Optional path to a TOML startup configuration file.
+    #[arg(long, global = true, env = "ZIMTONITE_CONFIG", value_name = "PATH")]
+    pub config: Option<PathBuf>,
+
+    /// Runtime data directory (contains zims/, indexes/, spool/, zimtonite.db).
+    #[arg(long, global = true, env = "ZIMTONITE_DATA_DIR", value_name = "DIR")]
+    pub data_dir: Option<PathBuf>,
+
+    /// Command to run.
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// Supported CLI subcommands.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Start the HTTP server (Web UI, /content/ ZIM server, JSON API, /mcp, /metrics).
+    Serve(ServeArgs),
+    /// Run a durable 5-stage indexing job headless against shared SQLite state.
+    Index(IndexArgs),
+    /// Run the 220-question section-level search evaluation benchmark.
+    Eval(EvalArgs),
+}
+
+/// Arguments for `zimtonite serve`.
+#[derive(Debug, Clone, Args)]
+pub struct ServeArgs {
+    /// Socket address to bind the HTTP server to.
+    #[arg(long, env = "ZIMTONITE_BIND_ADDR", value_name = "ADDR")]
+    pub bind: Option<SocketAddr>,
+
+    /// Precomputed Argon2 PHC hash for the admin password.
+    #[arg(long, env = "ZIMTONITE_ADMIN_PASSWORD_HASH", value_name = "HASH")]
+    pub admin_password_hash: Option<String>,
+
+    /// Plaintext admin password override (intended for env/first-boot; never logged).
+    #[arg(
+        long,
+        env = "ZIMTONITE_ADMIN_PASSWORD",
+        hide_env_values = true,
+        value_name = "PASSWORD"
+    )]
+    pub admin_password: Option<String>,
+}
+
+/// Arguments for `zimtonite index <book>`.
+#[derive(Debug, Clone, Args)]
+pub struct IndexArgs {
+    /// Target book slug or ZIM filename inside `zims_dir`.
+    pub book: String,
+
+    /// Optional embedding provider ID (omit for keyword-only or book's configured provider).
+    #[arg(long, value_name = "ID")]
+    pub provider: Option<String>,
+
+    /// Force a full reindex even if an active index already exists.
+    #[arg(long, default_value_t = false)]
+    pub reindex: bool,
+
+    /// Confirm estimated cloud embedding cost non-interactively before Stage 3.
+    #[arg(long, default_value_t = false)]
+    pub confirm_cost: bool,
+
+    /// Optional hard USD spend cap that pauses the job if exceeded.
+    #[arg(long, value_name = "USD")]
+    pub max_cost_usd: Option<f64>,
+}
+
+/// Arguments for `zimtonite eval`.
+#[derive(Debug, Clone, Args)]
+pub struct EvalArgs {
+    /// Path to the benchmark question JSON/JSONL file.
+    #[arg(long, value_name = "PATH")]
+    pub questions: Option<PathBuf>,
+
+    /// Restrict evaluation to a specific book slug.
+    #[arg(long, value_name = "SLUG")]
+    pub book: Option<String>,
+
+    /// Retrieval mode to evaluate (`hybrid`, `semantic`, or `keyword`).
+    #[arg(long, default_value = "hybrid")]
+    pub mode: SearchMode,
+
+    /// Maximum cutoff rank `k` to evaluate.
+    #[arg(long, default_value_t = 20)]
+    pub k: usize,
+
+    /// Optional path to write the JSON evaluation report.
+    #[arg(long, value_name = "PATH")]
+    pub output: Option<PathBuf>,
+}
+
+/// Optional TOML configuration file structure.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct FileConfig {
+    bind_addr: Option<SocketAddr>,
+    data_dir: Option<PathBuf>,
+    zims_dir: Option<PathBuf>,
+    indexes_dir: Option<PathBuf>,
+    spool_dir: Option<PathBuf>,
+    db_path: Option<PathBuf>,
+    admin_password_hash: Option<String>,
+}
+
+/// Resolved startup configuration shared across server, job runner, and CLI commands.
+///
+/// Custom `Debug` redacts `admin_password_hash` and `admin_password` so secrets
+/// are never emitted into logs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Config {
+    /// HTTP listen address.
+    pub bind_addr: SocketAddr,
+    /// Root runtime data directory (defaults to `.`).
+    pub data_dir: PathBuf,
+    /// Directory containing `.zim` archive files (`<data_dir>/zims` by default).
+    pub zims_dir: PathBuf,
+    /// Directory containing per-book Tantivy/usearch indexes (`<data_dir>/indexes` by default).
+    pub indexes_dir: PathBuf,
+    /// Temporary chunk spool directory used during active builds (`<data_dir>/spool` by default).
+    pub spool_dir: PathBuf,
+    /// Path to the SQLite database file (`<data_dir>/zimtonite.db` by default).
+    pub db_path: PathBuf,
+    /// Path to the TOML config file if one was provided.
+    pub config_path: Option<PathBuf>,
+    /// Optional Argon2 PHC password hash for the admin account.
+    pub admin_password_hash: Option<String>,
+    /// Optional plaintext admin password override from `ZIMTONITE_ADMIN_PASSWORD`.
+    pub admin_password: Option<String>,
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("bind_addr", &self.bind_addr)
+            .field("data_dir", &self.data_dir)
+            .field("zims_dir", &self.zims_dir)
+            .field("indexes_dir", &self.indexes_dir)
+            .field("spool_dir", &self.spool_dir)
+            .field("db_path", &self.db_path)
+            .field("config_path", &self.config_path)
+            .field(
+                "admin_password_hash",
+                &self.admin_password_hash.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "admin_password",
+                &self.admin_password.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+impl Config {
+    /// Loads `.env` (if present), parses CLI arguments and environment overrides,
+    /// and merges any TOML config file.
+    pub fn from_cli() -> Result<(Self, Command)> {
+        load_dotenv_if_present()?;
+        let cli = Cli::parse();
+        let config = Self::from_parsed_cli(&cli)?;
+        Ok((config, cli.command))
+    }
+
+    /// Resolves a [`Config`] from an already-parsed [`Cli`] struct.
+    pub fn from_parsed_cli(cli: &Cli) -> Result<Self> {
+        let file_cfg = match &cli.config {
+            Some(path) => read_toml_config(path)?,
+            None => FileConfig::default(),
+        };
+
+        let data_dir = cli
+            .data_dir
+            .clone()
+            .or(file_cfg.data_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        let default_bind: SocketAddr = DEFAULT_BIND_ADDR
+            .parse()
+            .map_err(|err| ZimtoniteError::Config(format!("invalid default bind addr: {err}")))?;
+
+        let (cli_bind, cli_hash, cli_pass) = match &cli.command {
+            Command::Serve(args) => (
+                args.bind,
+                args.admin_password_hash.clone(),
+                args.admin_password.clone(),
+            ),
+            Command::Index(_) | Command::Eval(_) => (
+                env_socket_addr("ZIMTONITE_BIND_ADDR")?,
+                non_empty_env("ZIMTONITE_ADMIN_PASSWORD_HASH"),
+                non_empty_env("ZIMTONITE_ADMIN_PASSWORD"),
+            ),
+        };
+
+        let bind_addr = cli_bind.or(file_cfg.bind_addr).unwrap_or(default_bind);
+        let zims_dir = file_cfg.zims_dir.unwrap_or_else(|| data_dir.join("zims"));
+        let indexes_dir = file_cfg
+            .indexes_dir
+            .unwrap_or_else(|| data_dir.join("indexes"));
+        let spool_dir = file_cfg.spool_dir.unwrap_or_else(|| data_dir.join("spool"));
+        let db_path = file_cfg
+            .db_path
+            .unwrap_or_else(|| data_dir.join("zimtonite.db"));
+
+        let admin_password_hash = cli_hash.filter(|s| !s.trim().is_empty()).or_else(|| {
+            file_cfg
+                .admin_password_hash
+                .filter(|s| !s.trim().is_empty())
+        });
+
+        let admin_password = cli_pass.filter(|s| !s.is_empty());
+
+        Ok(Self {
+            bind_addr,
+            data_dir,
+            zims_dir,
+            indexes_dir,
+            spool_dir,
+            db_path,
+            config_path: cli.config.clone(),
+            admin_password_hash,
+            admin_password,
+        })
+    }
+
+    /// Creates a [`Config`] rooted at `data_dir` with standard layout defaults.
+    pub fn with_data_dir(data_dir: impl Into<PathBuf>) -> Result<Self> {
+        let data_dir = data_dir.into();
+        let bind_addr: SocketAddr = DEFAULT_BIND_ADDR
+            .parse()
+            .map_err(|err| ZimtoniteError::Config(format!("invalid default bind addr: {err}")))?;
+
+        Ok(Self {
+            bind_addr,
+            zims_dir: data_dir.join("zims"),
+            indexes_dir: data_dir.join("indexes"),
+            spool_dir: data_dir.join("spool"),
+            db_path: data_dir.join("zimtonite.db"),
+            data_dir,
+            config_path: None,
+            admin_password_hash: None,
+            admin_password: None,
+        })
+    }
+
+    /// Ensures the runtime data directories exist on disk.
+    pub fn ensure_dirs(&self) -> Result<()> {
+        std::fs::create_dir_all(&self.data_dir)?;
+        std::fs::create_dir_all(&self.zims_dir)?;
+        std::fs::create_dir_all(&self.indexes_dir)?;
+        std::fs::create_dir_all(&self.spool_dir)?;
+        if let Some(parent) = self.db_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn load_dotenv_if_present() -> Result<()> {
+    match dotenvy::dotenv() {
+        Ok(_) => Ok(()),
+        Err(err) if err.not_found() => Ok(()),
+        Err(err) => Err(ZimtoniteError::Config(format!(
+            "failed to load .env file: {err}"
+        ))),
+    }
+}
+
+fn read_toml_config(path: &Path) -> Result<FileConfig> {
+    let raw = std::fs::read_to_string(path).map_err(|err| {
+        ZimtoniteError::Config(format!(
+            "failed to read config file {}: {err}",
+            path.display()
+        ))
+    })?;
+    let parsed: FileConfig = toml::from_str(&raw)?;
+    Ok(parsed)
+}
+
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+fn env_socket_addr(name: &str) -> Result<Option<SocketAddr>> {
+    match non_empty_env(name) {
+        Some(raw) => raw.parse::<SocketAddr>().map(Some).map_err(|err| {
+            ZimtoniteError::Config(format!("invalid {name} socket address '{raw}': {err}"))
+        }),
+        None => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use std::io::Write;
+
+    #[test]
+    fn resolves_default_paths_under_data_dir() {
+        let cli = Cli::try_parse_from(["zimtonite", "serve"]).expect("cli parses");
+        let cfg = Config::from_parsed_cli(&cli).expect("config builds");
+        assert_eq!(cfg.data_dir, PathBuf::from("."));
+        assert_eq!(cfg.zims_dir, PathBuf::from("./zims"));
+        assert_eq!(cfg.indexes_dir, PathBuf::from("./indexes"));
+        assert_eq!(cfg.spool_dir, PathBuf::from("./spool"));
+        assert_eq!(cfg.db_path, PathBuf::from("./zimtonite.db"));
+        assert_eq!(
+            cfg.bind_addr,
+            DEFAULT_BIND_ADDR.parse::<SocketAddr>().expect("valid addr")
+        );
+    }
+
+    #[test]
+    fn cli_overrides_toml_and_debug_redacts_secrets() {
+        let mut tmp = tempfile::NamedTempFile::new().expect("temp file");
+        writeln!(
+            tmp,
+            r#"
+bind_addr = "0.0.0.0:9090"
+data_dir = "/tmp/zimdata"
+admin_password_hash = "$argon2id$v=19$m=19456,t=2,p=1$abc$xyz"
+"#
+        )
+        .expect("write toml");
+
+        let cli = Cli::try_parse_from([
+            "zimtonite",
+            "--config",
+            tmp.path().to_str().expect("utf8 path"),
+            "serve",
+            "--bind",
+            "127.0.0.1:7777",
+            "--admin-password",
+            "super-secret-pass",
+        ])
+        .expect("cli parses");
+
+        let cfg = Config::from_parsed_cli(&cli).expect("config loads");
+        assert_eq!(
+            cfg.bind_addr,
+            "127.0.0.1:7777".parse::<SocketAddr>().expect("valid addr")
+        );
+        assert_eq!(cfg.data_dir, PathBuf::from("/tmp/zimdata"));
+        assert!(cfg.admin_password_hash.is_some());
+        assert_eq!(cfg.admin_password.as_deref(), Some("super-secret-pass"));
+
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("super-secret-pass"));
+        assert!(!dbg.contains("$argon2id$"));
+        assert!(dbg.contains("[REDACTED]"));
+    }
+}
