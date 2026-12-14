@@ -1,0 +1,324 @@
+<!DOCTYPE html><html lang="en"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Job Paused — Indexing Wikipedia (English) — Zimtonite</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'light-bg': '#FFFFFF',
+        'light-surface': '#F8F9FA',
+        'light-surface-2': '#EEF1F4',
+        'light-rule': '#E3E6EA',
+        'light-text': '#1A1D21',
+        'light-text-muted': '#5B6470',
+        'light-link': '#3366CC',
+        'light-on-link': '#FFFFFF',
+        'light-link-visited': '#6B4BA1',
+        'light-accent': '#0E7C7B',
+        'light-on-accent': '#FFFFFF',
+        'light-accent-soft': '#E6F3F3',
+        'light-success': '#1E8E5A',
+        'light-on-success': '#121212',
+        'light-success-soft': '#EBF7F1',
+        'light-warning': '#B7791F',
+        'light-on-warning': '#1F1F1F',
+        'light-warning-soft': '#FDF6E7',
+        'light-danger': '#C53030',
+        'light-on-danger': '#FFFFFF',
+        'light-danger-soft': '#FDF0F0',
+        'dark-bg': '#0F1215',
+        'dark-surface': '#161A1F',
+        'dark-surface-2': '#1E242B',
+        'dark-rule': '#2A3139',
+        'dark-text': '#E6E8EB',
+        'dark-text-muted': '#9AA4AF',
+        'dark-link': '#7FA8F5',
+        'dark-on-link': '#0F1215',
+        'dark-link-visited': '#B79CED',
+        'dark-accent': '#3BB8B5',
+        'dark-on-accent': '#0F1215',
+        'dark-accent-soft': '#122A2B',
+        'dark-success': '#34D399',
+        'dark-on-success': '#0F1215',
+        'dark-success-soft': '#112920',
+        'dark-warning': '#F59E0B',
+        'dark-on-warning': '#0F1215',
+        'dark-warning-soft': '#292011',
+        'dark-danger': '#F87171',
+        'dark-on-danger': '#0F1215',
+        'dark-danger-soft': '#2D1618',
+      },
+      borderRadius: {
+        'sm': '6px',
+        'DEFAULT': '10px',
+        'md': '10px',
+        'lg': '12px',
+        'full': '999px',
+      },
+      spacing: {
+        'gutter-xs': '4px',
+        'gutter-sm': '8px',
+        'gutter-md': '16px',
+        'gutter-lg': '24px',
+        'gutter-xl': '32px',
+        'section': '48px',
+        'page-desktop': '32px',
+        'page-mobile': '16px',
+      },
+      fontFamily: {
+        'display': ['"Source Serif 4"', 'sans-serif'],
+        'headline': ['"Source Serif 4"', 'sans-serif'],
+        'title': ['"Inter"', 'sans-serif'],
+        'body': ['"Inter"', 'sans-serif'],
+        'label': ['"Inter"', 'sans-serif'],
+        'mono': ['"JetBrains Mono"', 'monospace'],
+      },
+      fontSize: {
+        'display-lg': ['44px', { lineHeight: '52px', letterSpacing: '-0.5px', fontWeight: '600' }],
+        'display-lg-mobile': ['32px', { lineHeight: '40px', letterSpacing: '-0.25px', fontWeight: '600' }],
+        'headline-lg': ['36px', { lineHeight: '44px', letterSpacing: '-0.25px', fontWeight: '600' }],
+        'headline-lg-mobile': ['28px', { lineHeight: '36px', letterSpacing: '-0.2px', fontWeight: '600' }],
+        'headline-md': ['26px', { lineHeight: '34px', fontWeight: '600' }],
+        'headline-sm': ['20px', { lineHeight: '28px', fontWeight: '600' }],
+        'title-md': ['18px', { lineHeight: '26px', fontWeight: '600' }],
+        'body-lg': ['17px', { lineHeight: '28px', fontWeight: '400' }],
+        'body-md': ['14px', { lineHeight: '22px', fontWeight: '400' }],
+        'label-md': ['14px', { lineHeight: '20px', fontWeight: '500' }],
+        'label-sm': ['13px', { lineHeight: '18px', fontWeight: '400' }],
+        'mono-md': ['13px', { lineHeight: '20px', fontWeight: '400' }],
+        'mono-sm': ['12px', { lineHeight: '18px', fontWeight: '400' }],
+      },
+      transitionDuration: {
+        'state-change': '150ms',
+        'surface-enter': '200ms',
+        'surface-exit': '150ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'surface-enter': '0ms',
+        'surface-exit': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'surface-enter': 'ease-out',
+        'surface-exit': 'ease-in',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500&amp;family=Source+Serif+4:wght@600&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>.material-symbols-outlined { display: inline-block; width: 1em; height: 1em; line-height: 1 !important; box-sizing: content-box; overflow: hidden; white-space: nowrap; direction: ltr; vertical-align: middle; font-variation-settings: 'FILL' 0, 'wght' 300; } [hidden] { display: none !important; }</style>
+</head>
+<body class="bg-light-bg text-light-text font-body antialiased min-h-[1024px] flex flex-col" data-stitch-vh="min-h-[1024px]===min-h-screen">
+
+  <!-- Top Bar (56px) -->
+  <header class="h-[56px] bg-light-bg border-b border-light-rule sticky top-0 z-30">
+    <div class="h-full px-gutter-xl flex items-center justify-between gap-gutter-lg">
+      <a href="#home" class="flex items-center gap-2.5 shrink-0">
+        <svg class="w-6 h-6 text-light-accent shrink-0" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <polygon points="12,2 20,7 18,19 12,22 6,19 4,7" stroke="currentColor" stroke-width="1.5" fill="currentColor" fill-opacity="0.12"></polygon>
+          <polyline points="12,2 12,22" stroke="currentColor" stroke-width="1.2"></polyline>
+          <polyline points="4,7 12,11 20,7" stroke="currentColor" stroke-width="1.2"></polyline>
+          <polyline points="6,19 12,11 18,19" stroke="currentColor" stroke-width="1.2"></polyline>
+        </svg>
+        <span class="font-headline text-headline-sm text-light-text tracking-tight">Zimtonite</span>
+      </a>
+
+      <div class="flex-1 max-w-[540px]">
+        <div class="h-9 rounded-md border border-light-rule bg-light-bg px-gutter-sm flex items-center gap-gutter-sm">
+          <span class="material-symbols-outlined text-[18px] text-light-text-muted shrink-0" aria-hidden="true">search</span>
+          <input type="text" placeholder="Search the library…" aria-label="Search the library" class="w-full bg-transparent border-0 p-0 font-body text-body-md text-light-text placeholder:text-light-text-muted focus:ring-0">
+          <kbd class="shrink-0 px-1.5 py-0.5 rounded-sm bg-light-surface border border-light-rule font-mono text-mono-sm text-light-text-muted">⌘K</kbd>
+        </div>
+      </div>
+
+      <div class="flex items-center gap-gutter-sm shrink-0">
+        <button type="button" aria-label="Toggle theme" class="inline-flex items-center justify-center w-9 h-9 rounded-sm text-light-text-muted hover:bg-light-surface-2 hover:text-light-text">
+          <span class="material-symbols-outlined text-[18px]" aria-hidden="true">dark_mode</span>
+        </button>
+        <a href="#admin" class="px-gutter-sm py-1.5 rounded-sm font-label text-label-md text-light-text font-medium bg-light-surface-2">Admin</a>
+        <button type="button" aria-label="Account menu" class="w-8 h-8 rounded-full bg-light-surface-2 border border-light-rule flex items-center justify-center font-label text-label-sm font-medium text-light-text">A</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="flex-1 flex">
+    <!-- Left Sidebar (240px) -->
+    <aside class="hidden md:flex w-[240px] shrink-0 bg-light-surface border-r border-light-rule min-h-[1024px] flex-col p-gutter-md" data-stitch-vh="min-h-[1024px]===min-h-screen">
+      <nav aria-label="Admin navigation" class="flex flex-col gap-gutter-xs">
+        <a href="#library" class="flex items-center gap-gutter-sm px-gutter-sm py-2 rounded-sm text-light-text-muted hover:bg-light-surface-2 hover:text-light-text font-label text-label-md">
+          <span class="material-symbols-outlined text-[18px]" aria-hidden="true">library_books</span>
+          <span>Library</span>
+        </a>
+        <a href="#jobs" class="flex items-center justify-between px-gutter-sm py-2 rounded-sm bg-light-surface-2 text-light-text font-label text-label-md font-medium">
+          <span class="flex items-center gap-gutter-sm">
+            <span class="material-symbols-outlined text-[18px]" aria-hidden="true">pending_actions</span>
+            <span>Jobs</span>
+          </span>
+          <span class="inline-flex items-center justify-center min-w-6 h-6 px-gutter-sm rounded-full bg-light-warning text-light-on-warning font-mono text-mono-sm tabular-nums font-medium">1</span>
+        </a>
+        <a href="#providers" class="flex items-center gap-gutter-sm px-gutter-sm py-2 rounded-sm text-light-text-muted hover:bg-light-surface-2 hover:text-light-text font-label text-label-md">
+          <span class="material-symbols-outlined text-[18px]" aria-hidden="true">hub</span>
+          <span>Providers</span>
+        </a>
+        <a href="#system" class="flex items-center gap-gutter-sm px-gutter-sm py-2 rounded-sm text-light-text-muted hover:bg-light-surface-2 hover:text-light-text font-label text-label-md">
+          <span class="material-symbols-outlined text-[18px]" aria-hidden="true">dns</span>
+          <span>System</span>
+        </a>
+        <a href="#settings" class="flex items-center gap-gutter-sm px-gutter-sm py-2 rounded-sm text-light-text-muted hover:bg-light-surface-2 hover:text-light-text font-label text-label-md">
+          <span class="material-symbols-outlined text-[18px]" aria-hidden="true">settings</span>
+          <span>Settings</span>
+        </a>
+      </nav>
+    </aside>
+
+    <!-- Main Content -->
+    <main class="flex-1 p-gutter-xl max-w-[1200px] space-y-gutter-lg">
+      <!-- Amber Paused Banner -->
+      <div role="alert" class="p-gutter-md rounded-md border border-light-warning bg-light-warning-soft flex flex-wrap items-center justify-between gap-gutter-md">
+        <div class="flex items-center gap-gutter-sm">
+          <span class="material-symbols-outlined text-[20px] text-light-text shrink-0" aria-hidden="true">warning</span>
+          <p class="font-body text-body-md text-light-text font-medium">
+            Paused automatically: embedding server not responding (5 consecutive failures at 14:32)
+          </p>
+        </div>
+        <div class="flex items-center gap-gutter-sm shrink-0">
+          <button type="button" class="px-gutter-md py-1.5 rounded-sm bg-light-link text-light-on-link font-label text-label-md hover:opacity-90">Resume</button>
+          <button type="button" class="px-gutter-md py-1.5 rounded-sm bg-light-bg border border-light-rule text-light-text font-label text-label-md hover:bg-light-surface-2">Check provider</button>
+        </div>
+      </div>
+
+      <!-- Header -->
+      <div class="flex flex-wrap items-start justify-between gap-gutter-md">
+        <div class="space-y-gutter-xs">
+          <div class="flex flex-wrap items-center gap-gutter-sm">
+            <h1 class="font-headline text-headline-md text-light-text">Indexing · Wikipedia (English, no pictures) 2026-11</h1>
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full bg-light-warning-soft border border-light-warning text-light-text font-label text-label-sm font-medium">Paused · Embed stage</span>
+          </div>
+          <p class="font-mono text-mono-sm text-light-text-muted tabular-nums">Job #482 · Paused at 14:32</p>
+        </div>
+
+        <div class="flex items-center gap-gutter-sm shrink-0">
+          <button type="button" class="inline-flex items-center gap-gutter-sm px-gutter-md py-gutter-sm rounded-sm bg-light-link text-light-on-link font-label text-label-md hover:opacity-90">
+            <span class="material-symbols-outlined text-[16px]" aria-hidden="true">play_arrow</span>
+            <span>Resume</span>
+          </button>
+          <button type="button" class="inline-flex items-center gap-gutter-sm px-gutter-md py-gutter-sm rounded-sm bg-light-bg border border-light-rule text-light-danger font-label text-label-md hover:bg-light-danger-soft">
+            <span>Cancel</span>
+          </button>
+          <button type="button" class="inline-flex items-center gap-gutter-sm px-gutter-md py-gutter-sm rounded-sm bg-light-bg border border-light-rule text-light-text font-label text-label-md hover:bg-light-surface-2">
+            <span class="material-symbols-outlined text-[16px]" aria-hidden="true">download</span>
+            <span>Download log</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- 5-Step Stage Stepper (Paused at Embed) -->
+      <section class="p-gutter-lg rounded-md border border-light-rule bg-light-bg">
+        <div class="grid grid-cols-5 gap-gutter-sm">
+          <div class="flex flex-col items-center text-center">
+            <div class="w-8 h-8 rounded-full bg-light-success text-light-on-success flex items-center justify-center">
+              <span class="material-symbols-outlined text-[18px]" aria-hidden="true">check</span>
+            </div>
+            <span class="font-label text-label-sm font-medium text-light-text mt-gutter-sm">Scan</span>
+            <span class="font-mono text-mono-sm text-light-text-muted tabular-nums">4m</span>
+          </div>
+
+          <div class="flex flex-col items-center text-center">
+            <div class="w-8 h-8 rounded-full bg-light-success text-light-on-success flex items-center justify-center">
+              <span class="material-symbols-outlined text-[18px]" aria-hidden="true">check</span>
+            </div>
+            <span class="font-label text-label-sm font-medium text-light-text mt-gutter-sm">Keyword index</span>
+            <span class="font-mono text-mono-sm text-light-text-muted tabular-nums">3h 12m</span>
+          </div>
+
+          <div class="flex flex-col items-center text-center">
+            <div class="w-8 h-8 rounded-full bg-light-warning text-light-on-warning flex items-center justify-center">
+              <span class="material-symbols-outlined text-[18px]" aria-hidden="true">pause</span>
+            </div>
+            <span class="font-label text-label-sm font-medium text-light-text mt-gutter-sm">Embed</span>
+            <span class="font-mono text-mono-sm text-light-text-muted tabular-nums">Paused (46%)</span>
+          </div>
+
+          <div class="flex flex-col items-center text-center">
+            <div class="w-8 h-8 rounded-full border border-light-rule bg-light-bg text-light-text-muted flex items-center justify-center font-mono text-mono-sm">4</div>
+            <span class="font-label text-label-sm text-light-text-muted mt-gutter-sm">Vector index</span>
+            <span class="font-mono text-mono-sm text-light-text-muted">Pending</span>
+          </div>
+
+          <div class="flex flex-col items-center text-center">
+            <div class="w-8 h-8 rounded-full border border-light-rule bg-light-bg text-light-text-muted flex items-center justify-center font-mono text-mono-sm">5</div>
+            <span class="font-label text-label-sm text-light-text-muted mt-gutter-sm">Activate</span>
+            <span class="font-mono text-mono-sm text-light-text-muted">Pending</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Hero Progress Block (Amber bar) -->
+      <section class="p-gutter-lg rounded-md border border-light-rule bg-light-bg space-y-gutter-md">
+        <div class="flex items-center justify-between">
+          <span class="font-headline text-display-lg text-light-text tabular-nums">46%</span>
+          <span class="font-label text-label-md text-light-text-muted">Paused · Embed stage</span>
+        </div>
+        <div class="w-full h-1.5 rounded-full bg-light-surface-2 overflow-hidden">
+          <div class="h-full bg-light-warning rounded-full" style="width: 46%;"></div>
+        </div>
+        <p class="font-mono text-mono-md text-light-text-muted tabular-nums">
+          8,412,330 / 18,034,112 chunks · 0 chunks/s · ETA —
+        </p>
+      </section>
+
+      <!-- 4 Stat Cards -->
+      <section class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-gutter-md">
+        <article class="p-gutter-md rounded-md border border-light-rule bg-light-bg flex flex-col justify-between gap-gutter-sm">
+          <span class="font-label text-label-sm text-light-text-muted">Throughput (60m)</span>
+          <div class="flex items-end justify-between gap-gutter-sm">
+            <svg class="w-28 h-8 text-light-text-muted" viewBox="0 0 112 32" fill="none" aria-hidden="true">
+              <polyline points="2,14 24,15 48,14 72,28 110,28" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"></polyline>
+            </svg>
+            <span class="font-mono text-mono-md text-light-text font-medium tabular-nums">0/s</span>
+          </div>
+        </article>
+
+        <article class="p-gutter-md rounded-md border border-light-rule bg-light-bg flex flex-col justify-between gap-gutter-sm">
+          <span class="font-label text-label-sm text-light-text-muted">Tokens sent</span>
+          <span class="font-mono text-title-md text-light-text tabular-nums">2.71B</span>
+        </article>
+
+        <article class="p-gutter-md rounded-md border border-light-rule bg-light-bg flex flex-col justify-between gap-gutter-sm">
+          <span class="font-label text-label-sm text-light-text-muted">Cost</span>
+          <span class="font-mono text-mono-md text-light-text tabular-nums">$0.00 · local provider</span>
+        </article>
+
+        <article class="p-gutter-md rounded-md border border-light-warning bg-light-warning-soft flex flex-col justify-between gap-gutter-sm">
+          <span class="font-label text-label-sm text-light-text">Errors &amp; retries</span>
+          <span class="font-mono text-mono-md text-light-text font-medium tabular-nums">5 failures</span>
+        </article>
+      </section>
+
+      <!-- Log Viewer -->
+      <section class="rounded-md border border-light-rule bg-light-surface overflow-hidden">
+        <div class="px-gutter-md py-gutter-sm border-b border-light-rule flex items-center justify-between">
+          <span class="font-label text-label-sm font-medium text-light-text">Job log</span>
+          <span class="font-mono text-mono-sm text-light-text-muted">Tail paused</span>
+        </div>
+        <div class="p-gutter-md font-mono text-mono-sm space-y-1 tabular-nums overflow-x-auto">
+          <p><span class="text-light-text-muted">14:31:52</span> <span class="text-light-danger">ERROR embed.worker[1] connection refused: http://embed.local:8080/v1/embeddings</span></p>
+          <p><span class="text-light-text-muted">14:32:01</span> <span class="text-light-danger">ERROR embed.worker[2] consecutive failure 5/5 — auto-pausing job #482</span></p>
+          <p><span class="text-light-text-muted">14:32:01</span> <span class="text-light-text">INFO  checkpoint saved at 8,412,330 chunks</span></p>
+        </div>
+      </section>
+    </main>
+  </div>
+
+
+
+</body></html>

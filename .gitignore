@@ -1,0 +1,18 @@
+# Zimtonite runtime data
+zims/
+indexes/
+spool/
+zimtonite.db
+zimtonite.db-wal
+zimtonite.db-shm
+
+# Secrets and local environment
+.env
+.env.*
+
+# Rust build artifacts
+/target/
+
+# OS files
+.DS_Store
+Thumbs.db

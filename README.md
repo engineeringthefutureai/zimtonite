@@ -37,6 +37,7 @@ flowchart LR
 ## Documentation
 
 - [docs/initial-design.md](docs/initial-design.md) — Architecture, chunking, indexing pipeline, search design, UI areas, MCP tools, evaluation plan, and open questions.
+- [docs/mockups/README.md](docs/mockups/README.md) — UI design system ([design-system.md](docs/mockups/design-system.md)) and static HTML mockups for reader and admin screens.
 - [AGENTS.md](AGENTS.md) — Architectural invariants, conventions, and engineering guidelines for contributors and coding agents.
 
 ## Roadmap
