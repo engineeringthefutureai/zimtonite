@@ -24,6 +24,7 @@ use tower_http::trace::TraceLayer;
 
 use crate::config::Config;
 use crate::error::Result;
+use crate::mcp::{self, McpBackend};
 use crate::web::auth::{resolve_admin_password_hash, SessionStore};
 use crate::web::backend::{AdminBackend, ContentBackend, LibraryBackend, StubBackend};
 use crate::web::metrics::WebMetrics;
@@ -118,11 +119,19 @@ where
         .layer(TraceLayer::new_for_http())
 }
 
+/// Builds the full Axum router including `/mcp` Streamable HTTP.
+pub fn build_full_router<B>(config: Config, backend: Arc<B>) -> Router
+where
+    B: ContentBackend + LibraryBackend + AdminBackend + McpBackend + 'static,
+{
+    build_app_router(config, backend.clone()).merge(mcp::http_router(backend))
+}
+
 /// Starts the Zimtonite HTTP server and background job/library services.
 pub async fn serve(config: Config) -> Result<()> {
     config.ensure_dirs()?;
     let backend = Arc::new(StubBackend::default());
-    let app = build_app_router(config.clone(), backend);
+    let app = build_full_router(config.clone(), backend);
     let listener = TcpListener::bind(config.bind_addr).await?;
     tracing::info!(addr = %config.bind_addr, "listening for HTTP connections");
     axum::serve(listener, app).await?;

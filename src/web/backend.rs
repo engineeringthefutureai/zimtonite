@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use crate::embed::ProviderTestResult;
 use crate::error::{Result, ZimtoniteError};
+use crate::mcp::{McpBackend, McpReadResult};
 use crate::types::{
     BookRecord, ExtractedChunk, JobProgressEvent, JobRecord, ProviderConfig, SearchHit, SearchMode,
     SearchQuery, SearchResponse,
@@ -558,6 +559,31 @@ impl AdminBackend for StubBackend {
             disk_usage: Vec::new(),
             providers: Vec::new(),
         })
+    }
+}
+
+#[async_trait]
+impl McpBackend for StubBackend {
+    async fn search(&self, query: &SearchQuery) -> Result<SearchResponse> {
+        LibraryBackend::search(self, query).await
+    }
+
+    async fn read_chunk(
+        &self,
+        _book_slug: Option<&str>,
+        _chunk_id: u64,
+        _max_tokens: usize,
+        _neighbors: u8,
+    ) -> Result<Option<McpReadResult>> {
+        Ok(None)
+    }
+
+    async fn list_sources(&self) -> Result<Vec<BookRecord>> {
+        LibraryBackend::list_books(self).await
+    }
+
+    async fn verify_token_hash(&self, token_hash: &str) -> Result<bool> {
+        AdminBackend::verify_mcp_token_hash(self, token_hash).await
     }
 }
 
