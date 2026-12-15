@@ -326,6 +326,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--idle-exit-mins", type=float, default=15.0)
     ap.add_argument("--progress-chunks", type=int, default=8192,
                     help="chunks per encode call between status updates")
+    ap.add_argument("--pip", nargs="*", default=[],
+                    help="packages to pip install -U before loading the model")
     ap.add_argument("--fake", action="store_true", help="hash vectors, no torch (tests)")
     ap.add_argument("--fake-full-dims", type=int, default=768)
     args = ap.parse_args(argv)
@@ -346,6 +348,18 @@ def main(argv: list[str] | None = None) -> int:
         dims = int(manifest["dimensions"])
         doc_prefix = manifest.get("doc_prefix", "")
         shards = {int(s["index"]): s for s in manifest["shards"]}
+
+        if args.pip:
+            status.update(state="installing", pip=args.pip)
+            started_install = time.time()
+            proc = subprocess.run(
+                [sys.executable, "-m", "pip", "install", "-q", "-U", *args.pip],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            )
+            print(proc.stdout[-4000:], flush=True)
+            if proc.returncode != 0:
+                raise RuntimeError(f"pip install failed ({proc.returncode}): {proc.stdout[-1500:]}")
+            status.update(install_secs=time.time() - started_install)
 
         token_file = os.path.join(root, "hf_token")
         if os.path.exists(token_file):

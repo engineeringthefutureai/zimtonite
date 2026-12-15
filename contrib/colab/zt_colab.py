@@ -73,7 +73,10 @@ class Colab:
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired as err:
-            raise ColabError(f"`colab {args[0]}` timed out after {timeout:.0f}s") from err
+            partial = (err.stderr or b"")
+            partial = partial.decode("utf-8", "replace") if isinstance(partial, bytes) else partial
+            hint = f"; last output: {partial.strip()[-400:]}" if partial and partial.strip() else ""
+            raise ColabError(f"`colab {args[0]}` timed out after {timeout:.0f}s{hint}") from err
         if check and proc.returncode != 0:
             detail = (proc.stderr or proc.stdout).strip()[-1500:]
             raise ColabError(f"`colab {' '.join(args[:1])}` failed ({proc.returncode}): {detail}")
@@ -438,11 +441,10 @@ def cmd_run(args) -> int:
         log(f"session {session} up with {args.gpu} in {provisioned - started:.0f}s")
 
         # 2. Setup.
-        info = retry(lambda: colab.exec_py(MKDIRS), "prepare VM directories")
+        info = retry(lambda: colab.exec_py(MKDIRS, timeout=args.exec_timeout), "prepare VM directories")
         log(f"VM free disk: {info.get('free_gb', 0):.0f} GB")
-        if not args.skip_install:
-            log("installing packages on VM ...")
-            colab.install(args.pip)
+        # Packages are installed by the detached worker itself: upgrading them
+        # under the live kernel left later `colab exec` calls hanging.
         colab.upload(WORKER, f"{REMOTE_ROOT}/worker.py")
         with tempfile.TemporaryDirectory() as tmp:
             tmpd = Path(tmp)
@@ -466,8 +468,26 @@ def cmd_run(args) -> int:
             worker_args += ["--max-seq-len", str(args.max_seq_len)]
         if args.allow_no_parity:
             worker_args.append("--allow-no-parity")
+        if not args.skip_install and args.pip:
+            worker_args += ["--pip", *args.pip]
         worker_launched = True
-        pid = colab.exec_py(f"WORKER_ARGS_JSON = {json.dumps(json.dumps(worker_args))}\n" + LAUNCH)["pid"]
+        try:
+            pid = colab.exec_py(
+                f"WORKER_ARGS_JSON = {json.dumps(json.dumps(worker_args))}\n" + LAUNCH,
+                timeout=args.exec_timeout,
+            )["pid"]
+        except ColabError as err:
+            # The launch may have succeeded even if the exec reply was lost.
+            log(f"worker launch reply failed ({err}); checking whether it started ...")
+            st = None
+            for _ in range(6):
+                st = read_remote_status(colab, export_dir)
+                if st:
+                    break
+                time.sleep(10)
+            if not st:
+                raise
+            pid = st.get("pid")
         log(f"worker started (pid {pid}); pipelining {len(todo)} shards, {args.ahead} ahead")
         liveness = Liveness(args.stale_secs, grace_secs=max(args.stale_secs, 300.0))
 
@@ -627,14 +647,17 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--wait-gpu-mins", type=float, default=30.0)
     run.add_argument("--retry-secs", type=float, default=120.0)
     run.add_argument("--idle-exit-mins", type=float, default=15.0)
+    run.add_argument("--exec-timeout", type=float, default=180.0,
+                     help="seconds before a `colab exec` call is considered hung")
     run.add_argument("--stale-secs", type=float, default=180.0,
                      help="declare the worker dead after this long without a heartbeat")
     run.add_argument("--progress-secs", type=float, default=30.0, help="seconds between progress lines")
     run.add_argument("--assume-tps", type=int, default=80_000, help="tokens/s for estimates")
     run.add_argument("--assume-rate", type=float, default=10.0, help="units/hour when unknown")
     run.add_argument("--pip", nargs="+", default=["sentence-transformers>=6.1", "zstandard"],
-                     help="packages installed on the VM (Colab preinstalls an older "
-                          "sentence-transformers; embeddinggemma-2 needs >= 6.1)")
+                     help="packages the worker pip-installs on the VM before loading the model "
+                          "(Colab preinstalls an older sentence-transformers; embeddinggemma-2 "
+                          "needs >= 6.1)")
     run.add_argument("--skip-install", action="store_true")
     run.add_argument("--session", help="session name (default zt-<random>)")
     run.add_argument("--keep", action="store_true", help="do not stop the VM at the end")
