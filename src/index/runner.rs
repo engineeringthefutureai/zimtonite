@@ -8,13 +8,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::config::Config;
-use crate::embed::EmbeddingClient;
+use crate::embed::{truncate_and_l2_normalize, EmbeddingClient};
 use crate::error::{Result, ZimtoniteError};
 use crate::index::batch_pool::BatchEndpointPool;
 use crate::index::manifest::{
@@ -2418,29 +2419,267 @@ async fn embed_batch_with_transient_retries(
     max_retries_per_batch: usize,
     base_backoff_ms: u64,
 ) -> (Result<Vec<Vec<f32>>>, u64) {
-    let mut attempt = 0_usize;
-    let mut retries_used = 0_u64;
-    loop {
-        match client.embed_documents(texts).await {
-            Ok(vectors) => return (Ok(vectors), retries_used),
-            Err(err) => {
-                // Fail over immediately on availability errors so the pool can route
-                // the batch to another healthy endpoint or wait on a probe schedule.
-                if err.is_embedding_unavailable() {
+    embed_batch_resilient(client, texts, max_retries_per_batch, base_backoff_ms, 0).await
+}
+
+fn embed_batch_resilient<'a>(
+    client: &'a Arc<dyn EmbeddingClient>,
+    texts: &'a [String],
+    max_retries_per_batch: usize,
+    base_backoff_ms: u64,
+    depth: usize,
+) -> BoxFuture<'a, (Result<Vec<Vec<f32>>>, u64)> {
+    Box::pin(async move {
+        if texts.is_empty() {
+            return (Ok(Vec::new()), 0);
+        }
+
+        let mut attempt = 0_usize;
+        let mut retries_used = 0_u64;
+        loop {
+            match client.embed_documents(texts).await {
+                Ok(vectors) => return (Ok(vectors), retries_used),
+                Err(err) => {
+                    // Fail over immediately on availability errors so the pool can route
+                    // the batch to another healthy endpoint or wait on a probe schedule.
+                    if err.is_embedding_unavailable() {
+                        return (Err(err), retries_used);
+                    }
+                    if err.is_context_length_error() && depth < 6 {
+                        if texts.len() > 1 {
+                            let mid = texts.len() / 2;
+                            let (left_res, left_retries) = embed_batch_resilient(
+                                client,
+                                &texts[..mid],
+                                max_retries_per_batch,
+                                base_backoff_ms,
+                                depth + 1,
+                            )
+                            .await;
+                            retries_used += left_retries;
+                            let mut combined = match left_res {
+                                Ok(v) => v,
+                                Err(e) => return (Err(e), retries_used),
+                            };
+                            let (right_res, right_retries) = embed_batch_resilient(
+                                client,
+                                &texts[mid..],
+                                max_retries_per_batch,
+                                base_backoff_ms,
+                                depth + 1,
+                            )
+                            .await;
+                            retries_used += right_retries;
+                            match right_res {
+                                Ok(v) => {
+                                    combined.extend(v);
+                                    return (Ok(combined), retries_used);
+                                }
+                                Err(e) => return (Err(e), retries_used),
+                            }
+                        }
+
+                        // Single oversized item: truncate if <= 10% over limit, else split and mean-pool.
+                        let text = &texts[0];
+                        if text.len() <= 1 {
+                            return (Err(err), retries_used);
+                        }
+                        let bounds = err.context_length_bounds();
+                        let within_ten_pct = matches!(
+                            bounds,
+                            Some((limit, actual)) if limit > 0 && actual <= limit + limit / 10
+                        );
+
+                        if within_ten_pct {
+                            if let Some((limit, actual)) = bounds {
+                                let target_bytes =
+                                    (text.len().saturating_mul(limit).saturating_mul(85)
+                                        / (actual.max(1).saturating_mul(100)))
+                                    .max(32)
+                                    .min(text.len().saturating_sub(1));
+                                let truncated = truncate_text_for_embed_retry(text, target_bytes);
+                                tracing::warn!(
+                                    limit_tokens = limit,
+                                    actual_tokens = actual,
+                                    orig_bytes = text.len(),
+                                    new_bytes = truncated.len(),
+                                    "embedding chunk within 10% of context limit; truncating and retrying"
+                                );
+                                let one = [truncated];
+                                let (res, r) = embed_batch_resilient(
+                                    client,
+                                    &one,
+                                    max_retries_per_batch,
+                                    base_backoff_ms,
+                                    depth + 1,
+                                )
+                                .await;
+                                retries_used += r;
+                                return (res, retries_used);
+                            }
+                        }
+
+                        let parts = match bounds {
+                            Some((limit, actual)) if limit > 0 => (actual.saturating_mul(100))
+                                .div_ceil((limit.saturating_mul(75)).max(1))
+                                .clamp(2, 16),
+                            _ => 2,
+                        };
+                        let segments = split_text_for_embed_retry(text, parts);
+                        if segments.len() >= 2 {
+                            tracing::warn!(
+                                parts = segments.len(),
+                                orig_bytes = text.len(),
+                                "embedding chunk exceeded context limit by >10%; splitting and pooling vectors"
+                            );
+                            let (seg_res, r) = embed_batch_resilient(
+                                client,
+                                &segments,
+                                max_retries_per_batch,
+                                base_backoff_ms,
+                                depth + 1,
+                            )
+                            .await;
+                            retries_used += r;
+                            return match seg_res {
+                                Ok(vecs) => {
+                                    let pooled = pool_and_normalize_vectors(&vecs);
+                                    (pooled.map(|v| vec![v]), retries_used)
+                                }
+                                Err(e) => (Err(e), retries_used),
+                            };
+                        }
+
+                        // Last-resort 20% truncation when the single item cannot split further.
+                        let target_bytes = ((text.len().saturating_mul(4)) / 5)
+                            .max(32)
+                            .min(text.len().saturating_sub(1));
+                        let truncated = truncate_text_for_embed_retry(text, target_bytes);
+                        let one = [truncated];
+                        let (res, r) = embed_batch_resilient(
+                            client,
+                            &one,
+                            max_retries_per_batch,
+                            base_backoff_ms,
+                            depth + 1,
+                        )
+                        .await;
+                        retries_used += r;
+                        return (res, retries_used);
+                    }
+                    if err.is_transient() && attempt < max_retries_per_batch {
+                        attempt += 1;
+                        retries_used += 1;
+                        let shift = (attempt - 1).min(6) as u32;
+                        let delay_ms = base_backoff_ms.saturating_mul(1_u64 << shift);
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        continue;
+                    }
                     return (Err(err), retries_used);
                 }
-                if err.is_transient() && attempt < max_retries_per_batch {
-                    attempt += 1;
-                    retries_used += 1;
-                    let shift = (attempt - 1).min(6) as u32;
-                    let delay_ms = base_backoff_ms.saturating_mul(1_u64 << shift);
-                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                    continue;
-                }
-                return (Err(err), retries_used);
             }
         }
+    })
+}
+
+fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
     }
+    idx
+}
+
+fn truncate_text_for_embed_retry(text: &str, target_bytes: usize) -> String {
+    let mut end = floor_char_boundary(text, target_bytes.min(text.len().saturating_sub(1)));
+    if end == 0 {
+        end = text.chars().next().map_or(0, char::len_utf8);
+    }
+    let min_ws = end.saturating_sub((end / 7).max(16));
+    if let Some(rel_ws) = text[min_ws..end].rfind(char::is_whitespace) {
+        let candidate = min_ws + rel_ws;
+        if candidate > 0 {
+            end = candidate;
+        }
+    }
+    let trimmed = text[..end].trim();
+    if trimmed.is_empty() {
+        text[..end].to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn split_text_for_embed_retry(text: &str, parts: usize) -> Vec<String> {
+    let target_parts = parts.clamp(2, 16);
+    if text.len() < target_parts * 2 {
+        return Vec::new();
+    }
+
+    let mut cut_points = Vec::with_capacity(target_parts + 1);
+    cut_points.push(0usize);
+    let slack = (text.len() / (target_parts * 4)).max(16);
+
+    for i in 1..target_parts {
+        let prev = *cut_points.last().unwrap_or(&0);
+        let ideal = floor_char_boundary(text, (text.len() * i) / target_parts);
+        let mut chosen = ideal;
+
+        let lo = floor_char_boundary(text, ideal.saturating_sub(slack)).max(prev + 1);
+        let hi = floor_char_boundary(text, ideal.saturating_add(slack))
+            .min(text.len().saturating_sub(1));
+        if lo < hi {
+            if let Some(rel) = text[lo..hi].rfind(char::is_whitespace) {
+                let ws_idx = lo + rel + text[lo + rel..].chars().next().map_or(1, char::len_utf8);
+                if ws_idx > prev && ws_idx < text.len() {
+                    chosen = ws_idx;
+                }
+            }
+        }
+
+        if chosen > prev && chosen < text.len() {
+            cut_points.push(chosen);
+        }
+    }
+    cut_points.push(text.len());
+
+    let mut out = Vec::new();
+    for win in cut_points.windows(2) {
+        let seg = text[win[0]..win[1]].trim();
+        if !seg.is_empty() && seg.len() < text.len() {
+            out.push(seg.to_string());
+        }
+    }
+    out
+}
+
+fn pool_and_normalize_vectors(vectors: &[Vec<f32>]) -> Result<Vec<f32>> {
+    let first = vectors.first().ok_or_else(|| {
+        ZimtoniteError::Embedding("cannot pool empty vector segment list".to_string())
+    })?;
+    let dims = first.len();
+    if dims == 0 {
+        return Err(ZimtoniteError::Embedding(
+            "cannot pool 0-dimensional vectors".to_string(),
+        ));
+    }
+    let mut sum = vec![0.0_f32; dims];
+    for v in vectors {
+        if v.len() != dims {
+            return Err(ZimtoniteError::Embedding(format!(
+                "segment vector dimension mismatch while pooling: expected {dims}, got {}",
+                v.len()
+            )));
+        }
+        for (acc, &val) in sum.iter_mut().zip(v.iter()) {
+            *acc += val;
+        }
+    }
+    let count = vectors.len() as f32;
+    for acc in &mut sum {
+        *acc /= count;
+    }
+    Ok(truncate_and_l2_normalize(&sum, dims))
 }
 
 /// Ensures `Path` helper stays used cleanly without warnings.
@@ -3549,5 +3788,88 @@ mod tests {
             .expect("clean pause");
         assert!(started.elapsed() < Duration::from_secs(5));
         assert_eq!(res.status, JobStatus::Paused);
+    }
+
+    #[test]
+    fn parses_vllm_context_length_bounds() {
+        let msg = r#"embedding provider 'Local OpenAI-compatible (google/embeddinggemma-2)' returned HTTP 400 Bad Request: {"error":{"message":"This model's maximum context length is 8192 tokens. However, your prompt contains at least 8193 input tokens, which exceeds this limit even without any output tokens. Please reduce the length of the input prompt."}}"#;
+        let err = ZimtoniteError::Embedding(msg.to_string());
+        assert!(err.is_context_length_error());
+        assert_eq!(err.context_length_bounds(), Some((8192, 8193)));
+
+        let auth_err =
+            ZimtoniteError::Embedding("returned HTTP 401 Unauthorized: invalid key".to_string());
+        assert!(!auth_err.is_context_length_error());
+        assert_eq!(auth_err.context_length_bounds(), None);
+    }
+
+    #[tokio::test]
+    async fn embed_batch_recovers_from_context_length_via_truncate_and_split_pool() {
+        struct ContextLimitEmbedder {
+            cfg: ProviderConfig,
+            max_chars: usize,
+        }
+
+        #[async_trait]
+        impl EmbeddingClient for ContextLimitEmbedder {
+            fn config(&self) -> &ProviderConfig {
+                &self.cfg
+            }
+
+            async fn embed_documents(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+                for t in texts {
+                    if t.len() > self.max_chars {
+                        let actual = (t.len() * 100) / self.max_chars * 8192 / 100;
+                        return Err(ZimtoniteError::Embedding(format!(
+                            "This model's maximum context length is {} tokens. However, your prompt contains at least {} input tokens, which exceeds this limit.",
+                            8192,
+                            actual.max(8193)
+                        )));
+                    }
+                }
+                Ok(texts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, _)| truncate_and_l2_normalize(&[1.0, (i + 1) as f32, 0.0, 0.0], 4))
+                    .collect())
+            }
+
+            async fn embed_query(&self, _query: &str) -> Result<Vec<f32>> {
+                Ok(vec![1.0, 0.0, 0.0, 0.0])
+            }
+
+            async fn test_connection(&self) -> Result<ProviderTestResult> {
+                Ok(ProviderTestResult {
+                    reachable: true,
+                    model: "ctx".to_string(),
+                    dimensions: 4,
+                    latency_ms: 1,
+                })
+            }
+        }
+
+        let client: Arc<dyn EmbeddingClient> = Arc::new(ContextLimitEmbedder {
+            cfg: test_provider(false),
+            max_chars: 200,
+        });
+
+        // 1. Mixed batch with one normal item and one ~5% over-limit item (bisects + truncates).
+        let normal = "short normal text".to_string();
+        let slightly_over = vec!["ab"; 70].join(" "); // 209 chars (~4.5% over 200-char limit)
+        let (vecs, _) =
+            embed_batch_with_transient_retries(&client, &[normal, slightly_over], 2, 1).await;
+        let vecs = vecs.expect("mixed batch recovers");
+        assert_eq!(vecs.len(), 2);
+
+        // 2. Single item >250% over limit splits into sub-windows and returns an L2-normalized pooled vector.
+        let way_over = vec!["word"; 120].join(" "); // 599 chars (~3x limit)
+        let (pooled_res, _) = embed_batch_with_transient_retries(&client, &[way_over], 2, 1).await;
+        let pooled_vecs = pooled_res.expect("huge single item recovers via split + pool");
+        assert_eq!(pooled_vecs.len(), 1);
+        let norm: f32 = pooled_vecs[0].iter().map(|&x| x * x).sum::<f32>().sqrt();
+        assert!(
+            (norm - 1.0).abs() < 1e-5,
+            "expected L2 norm 1.0, got {norm}"
+        );
     }
 }

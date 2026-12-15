@@ -113,6 +113,32 @@ impl ZimtoniteError {
         }
     }
 
+    /// Returns `true` if the error indicates an HTTP 400 / API context-length overflow.
+    pub fn is_context_length_error(&self) -> bool {
+        let Self::Embedding(msg) = self else {
+            return false;
+        };
+        let lower = msg.to_ascii_lowercase();
+        [
+            "maximum context length",
+            "context length",
+            "too many tokens",
+            "exceeds the limit",
+            "token limit",
+            "input length",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    }
+
+    /// Attempts to extract `(limit_tokens, actual_tokens)` from a context-length error message.
+    pub fn context_length_bounds(&self) -> Option<(usize, usize)> {
+        let Self::Embedding(msg) = self else {
+            return None;
+        };
+        parse_context_length_bounds(msg)
+    }
+
     /// Maps the error to an appropriate HTTP status code for API and Web responses.
     pub fn status_code(&self) -> StatusCode {
         match self {
@@ -135,5 +161,50 @@ impl ZimtoniteError {
             | Self::Io(_)
             | Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
+    }
+}
+
+/// Parses `(limit_tokens, actual_tokens)` from OpenAI / vLLM / llama.cpp context-limit errors.
+pub fn parse_context_length_bounds(msg: &str) -> Option<(usize, usize)> {
+    let lower = msg.to_ascii_lowercase();
+    let limit = [
+        "maximum context length is",
+        "maximum context length:",
+        "context length is",
+        "context length of",
+        "context window is",
+        "token limit is",
+        "max_model_len=",
+    ]
+    .iter()
+    .find_map(|prefix| extract_first_usize_after(&lower, prefix))?;
+
+    let actual = [
+        "contains at least",
+        "prompt contains",
+        "requested",
+        "resulted in",
+        "input has",
+        "passed",
+    ]
+    .iter()
+    .find_map(|prefix| extract_first_usize_after(&lower, prefix))?;
+
+    (actual > limit).then_some((limit, actual))
+}
+
+fn extract_first_usize_after(lower: &str, needle: &str) -> Option<usize> {
+    let start = lower.find(needle)? + needle.len();
+    let tail = &lower[start..];
+    let window = &tail[..tail.len().min(32)];
+    let digit_start = window.find(|c: char| c.is_ascii_digit())?;
+    let digits: String = window[digit_start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<usize>().ok()
     }
 }
