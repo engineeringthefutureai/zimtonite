@@ -96,3 +96,35 @@ python3 -m unittest discover -s contrib/colab/tests -v
 
 These use `tests/fake_colab.py` (a local stand-in for the `colab` CLI) and the
 worker's `--fake` hash embeddings, so they need no GPU, network or account.
+
+## Embedding some shards locally (vLLM)
+
+`local_embed.py` embeds shards of the same export on local
+OpenAI-compatible servers, side by side with Colab lanes. Every embedder
+claims the shard it works on in `claims/` inside the export directory,
+so nobody embeds a shard twice; a claim not refreshed for 15 minutes is
+taken over. Local vectors are written as the same `vecs_NNNN.f16.zst`
+files and ingested the same way.
+
+Start one server per GPU with the export's model, for example:
+
+```sh
+vllm serve google/embeddinggemma-300m --runner pooling --dtype bfloat16 --port 8001
+vllm serve google/embeddinggemma-300m --runner pooling --dtype bfloat16 --port 8002
+```
+
+Then (stdlib Python is enough; numpy makes it faster):
+
+```sh
+python3 contrib/colab/local_embed.py EXPORT_DIR \
+    --url http://127.0.0.1:8001/v1 --url http://127.0.0.1:8002/v1 \
+    --order desc
+```
+
+Every server must first pass the parity gate against the export's
+reference vectors (`--parity-min`, default 0.99), so a wrong model,
+prompt format or dtype is refused before any shard is written. Shards
+are taken from the top down by default (`--order desc`), away from the
+Colab lanes; `--shards` and `--max-shards` narrow the work, and
+`--batch` / `--concurrency` tune the request size and parallel requests
+per server. Ctrl-C releases the claims.

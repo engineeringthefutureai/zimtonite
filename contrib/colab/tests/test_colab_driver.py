@@ -150,6 +150,16 @@ class DriverTest(unittest.TestCase):
         self.assertIn("zimtonite index test_book --external-embed", self.output)
         zt_colab._LANE = None
 
+    def test_shards_claimed_by_others_are_left_alone(self):
+        import claims
+        make_export(self.export)
+        self.assertTrue(claims.claim(self.export, 1, "local@b60:1"))
+        self.assertEqual(self.run_driver(), zt_colab.EXIT_INCOMPLETE, self.output)
+        self.assertEqual(sorted(p.name for p in self.export.glob("vecs_*.f16.zst")),
+                         ["vecs_0000.f16.zst", "vecs_0002.f16.zst"])
+        self.assertEqual(claims.read_owner(self.export, 1), "local@b60:1", "foreign claim kept")
+        self.assertFalse((self.export / "claims" / "0000.claim").exists(), "own claims released")
+
     def test_nothing_to_do_does_not_provision(self):
         make_export(self.export, shards=1)
         self.assertEqual(self.run_driver(), 0)

@@ -451,8 +451,14 @@ def main(argv: list[str] | None = None) -> int:
             chunks_path = os.path.join(in_dir, shard["chunks_file"])
             ready_path = os.path.join(in_dir, f"chunks_{idx:04d}.ready")
             waited_since = time.time()
+            skip_path = os.path.join(in_dir, f"chunks_{idx:04d}.skip")
             status.update(state="waiting_input", current_shard=idx)
+            skipped = False
             while not os.path.exists(ready_path):
+                if os.path.exists(skip_path):
+                    # Another embedder claimed this shard; the driver will not upload it.
+                    skipped = True
+                    break
                 if os.path.exists(os.path.join(root, "STOP")):
                     status.update(state="stopped", current_shard=None)
                     return 0
@@ -461,6 +467,8 @@ def main(argv: list[str] | None = None) -> int:
                     return 0
                 time.sleep(2)
 
+            if skipped:
+                continue
             with open(ready_path, encoding="utf-8") as fh:
                 expected_sha = fh.read().strip()
             actual_sha = sha256_file(chunks_path)

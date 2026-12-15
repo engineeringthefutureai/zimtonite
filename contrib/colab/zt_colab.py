@@ -34,6 +34,9 @@ import tempfile
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import claims  # noqa: E402  (shared with local_embed.py)
+
 HERE = Path(__file__).resolve().parent
 WORKER = HERE / "worker.py"
 MANIFEST = "spool_manifest.json"
@@ -468,7 +471,9 @@ def cmd_run(args) -> int:
     shards = {int(s["index"]): s for s in manifest["shards"]}
     done = done_shards(export_dir, manifest)
     selected = parse_shard_spec(args.shards, set(shards))
-    todo = [i for i in sorted(shards) if i not in done and (selected is None or i in selected)]
+    claim_owner = claims.owner_id(f"colab-{_LANE or 'main'}")
+    todo = [i for i in sorted(shards) if i not in done and (selected is None or i in selected)
+            and not claims.claimed_by_other(export_dir, i, claim_owner)]
     book = manifest["book_slug"]
     if not todo and selected is not None:
         log(f"selected shards already embedded; {len(done)}/{len(shards)} done overall")
@@ -520,6 +525,7 @@ def cmd_run(args) -> int:
     token_is_temp = False
     worker_launched = False
     holders: list[subprocess.Popen] = []
+    claimed_now: set[int] = set()
     try:
         # 1. Provision (wait for the shared GPU pool if needed).
         deadline = time.time() + args.wait_gpu_mins * 60
@@ -595,6 +601,7 @@ def cmd_run(args) -> int:
         uploaded: list[int] = []
         pending = list(todo)
         fetched: set[int] = set()
+        skipped: set[int] = set()
         stop_requested = False
         last_usage = time.time()
         spent = 0.0
@@ -604,6 +611,20 @@ def cmd_run(args) -> int:
             in_flight = [i for i in uploaded if i not in fetched]
             while pending and len(in_flight) < args.ahead and not stop_requested:
                 idx = pending.pop(0)
+                if ((export_dir / shards[idx]["vectors_file"]).exists()
+                        or not claims.claim(export_dir, idx, claim_owner)):
+                    # Done or claimed by another embedder since this run started.
+                    with tempfile.NamedTemporaryFile("w", suffix=".skip", delete=False) as fh:
+                        pass
+                    try:
+                        retry(lambda: colab.upload(Path(fh.name), f"{REMOTE_ROOT}/in/chunks_{idx:04d}.skip"),
+                              f"skip shard {idx}")
+                    finally:
+                        os.unlink(fh.name)
+                    skipped.add(idx)
+                    log(f"skipping shard {idx}: done or claimed by {claims.read_owner(export_dir, idx)}")
+                    continue
+                claimed_now.add(idx)
                 src = export_dir / shards[idx]["chunks_file"]
                 t0 = time.time()
                 retry(lambda: colab.upload(src, f"{REMOTE_ROOT}/in/{shards[idx]['chunks_file']}"),
@@ -645,6 +666,7 @@ def cmd_run(args) -> int:
                 colab.rm(f"{REMOTE_ROOT}/out/{shard['vectors_file']}")
                 colab.rm(f"{REMOTE_ROOT}/out/vecs_{idx:04d}.json")
                 fetched.add(idx)
+                claims.release(export_dir, idx, claim_owner)
                 done.add(idx)
                 tps = side["tokens"] / side["seconds"] if side.get("seconds") else 0
                 log(f"shard {idx} done: {side['count']:,} vectors, {tps:,.0f} tok/s, "
@@ -666,7 +688,11 @@ def cmd_run(args) -> int:
                 )
             # Outputs are written before the worker changes state, so this probe
             # already fetched everything a finished worker produced.
-            if all(i in fetched for i in todo) or state_name in ("done", "stopped", "idle_exit"):
+            for i in uploaded:
+                if i not in fetched:
+                    claims.refresh(export_dir, i)
+            if (all(i in fetched or i in skipped for i in todo)
+                    or state_name in ("done", "stopped", "idle_exit")):
                 break
 
             now = time.time()
@@ -713,6 +739,8 @@ def cmd_run(args) -> int:
         if worker_launched:
             fetch_worker_log(colab, export_dir)
     finally:
+        for i in claimed_now:
+            claims.release(export_dir, i, claim_owner)
         for h in holders:
             if h.poll() is None:
                 h.terminate()
