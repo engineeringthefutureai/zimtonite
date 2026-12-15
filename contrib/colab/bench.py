@@ -44,7 +44,6 @@ def main() -> int:
         if args.pip:
             subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-U", *args.pip], check=True)
         import torch  # type: ignore
-        from sentence_transformers import SentenceTransformer  # type: ignore
 
         report.update(state="loading", versions=worker.library_versions(),
                       gpu=torch.cuda.get_device_name(0), cpus=os.cpu_count())
@@ -54,57 +53,60 @@ def main() -> int:
         random.Random(7).shuffle(prompts)
         prompts = prompts[: args.sample]
 
-        def load(attn: str):
-            m = SentenceTransformer(args.model, device="cuda", model_kwargs={
-                "torch_dtype": torch.bfloat16, "attn_implementation": attn})
-            return m
-
-        model = load("sdpa")
-        tok = model.tokenizer
+        # The production backend (token-budget batching, OOM halving).
+        backend = worker.SentenceTransformersBackend(args.model, 256, None, 0)
+        auto_budget = backend.batch_tokens
+        report["default_attn"] = getattr(
+            backend.model[0].auto_model.config, "_attn_implementation", None)
         t0 = time.time()
-        lengths = [len(x) for x in tok(prompts, add_special_tokens=True, truncation=False)["input_ids"]]
-        report["tokenize_only_tok_per_s"] = sum(lengths) / (time.time() - t0)
+        lengths = backend.token_lengths(prompts)
+        report["tokenize_only_tok_per_s"] = round(sum(lengths) / (time.time() - t0))
         order = sorted(range(len(prompts)), key=lambda i: lengths[i])
         prompts = [prompts[i] for i in order]
-        total_tokens = sum(min(n, model.max_seq_length) for n in lengths)
-        report.update(sample=len(prompts), sample_tokens=total_tokens,
-                      mean_len=total_tokens / len(prompts), max_len=max(lengths))
+        lengths = [lengths[i] for i in order]
+        total_tokens = sum(min(n, backend.max_len) for n in lengths)
+        report.update(sample=len(prompts), sample_tokens=total_tokens, auto_budget=auto_budget,
+                      mean_len=round(total_tokens / len(prompts), 1), max_len=max(lengths),
+                      model_max_len=backend.max_len)
         write(out_path, report)
 
-        def run(model, label: str, batch_size: int) -> None:
+        def run(label: str, batch_size: int, budget: int) -> None:
             report["state"] = f"running {label}"
             write(out_path, report)
-            model.encode(prompts[:batch_size], batch_size=batch_size, prompt="",
-                         convert_to_numpy=True, show_progress_bar=False)  # warmup
-            torch.cuda.synchronize()
-            torch.cuda.reset_peak_memory_stats()
-            t = time.time()
-            model.encode(prompts, batch_size=batch_size, prompt="", convert_to_numpy=True,
-                         show_progress_bar=False)
-            torch.cuda.synchronize()
-            secs = time.time() - t
-            report["results"].append({
-                "config": label, "batch_size": batch_size, "seconds": round(secs, 2),
-                "tok_per_s": round(total_tokens / secs),
-                "chunks_per_s": round(len(prompts) / secs, 1),
-                "peak_gib": round(torch.cuda.max_memory_allocated() / 2**30, 2),
-            })
+            backend.batch_size, backend.batch_tokens, backend.oom_retries = batch_size, budget, 0
+            try:
+                backend.embed(prompts[:64], lengths[:64])  # warmup
+                torch.cuda.synchronize()
+                torch.cuda.reset_peak_memory_stats()
+                t = time.time()
+                backend.embed(prompts, lengths)
+                torch.cuda.synchronize()
+                secs = time.time() - t
+                report["results"].append({
+                    "config": label, "batch_size": batch_size, "batch_tokens": budget,
+                    "seconds": round(secs, 2), "tok_per_s": round(total_tokens / secs),
+                    "chunks_per_s": round(len(prompts) / secs, 1),
+                    "peak_gib": round(torch.cuda.max_memory_allocated() / 2**30, 2),
+                    "oom_retries": backend.oom_retries,
+                })
+            except Exception as err:
+                torch.cuda.empty_cache()
+                report["results"].append({"config": label, "error": repr(err)[:400]})
             write(out_path, report)
 
-        for bs in (64, 256, 1024):
-            run(model, f"sdpa bs={bs}", bs)
-        del model
-        torch.cuda.empty_cache()
-        eager = load("eager")
-        run(eager, "eager bs=256", 256)
-        del eager
-        torch.cuda.empty_cache()
-        try:
-            compiled = load("sdpa")
-            compiled[0].auto_model = torch.compile(compiled[0].auto_model, dynamic=True)
-            run(compiled, "sdpa+compile bs=256", 256)
-        except Exception as err:  # compile support varies by torch/transformers
-            report["results"].append({"config": "sdpa+compile bs=256", "error": repr(err)[:500]})
+        run("production bs=256", 256, auto_budget)
+        run("bs=1024", 1024, auto_budget)
+        run("bs=1024 2x budget", 1024, auto_budget * 2)
+        run("bs=4096 4x budget", 4096, auto_budget * 4)
+        ok = [r for r in report["results"] if "tok_per_s" in r]
+        best = max(ok, key=lambda r: r["tok_per_s"]) if ok else None
+        if best:
+            try:
+                backend.model[0].auto_model = torch.compile(
+                    backend.model[0].auto_model, dynamic=True)
+                run(f"compile + {best['config']}", best["batch_size"], best["batch_tokens"])
+            except Exception as err:  # compile support varies by torch/transformers
+                report["results"].append({"config": "compile", "error": repr(err)[:400]})
         report["state"] = "done"
     except Exception as err:
         report.update(state="error", error=repr(err)[:1000], trace=traceback.format_exc()[-3000:])
