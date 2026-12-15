@@ -275,6 +275,17 @@ def progress_line(st: dict, shards: dict, done: set, spent: float, provisioned: 
     return " | ".join(parts)
 
 
+def is_retryable_alloc_error(detail: str) -> bool:
+    """True when ``colab new`` failed for lack of capacity (retry), not entitlement.
+
+    The CLI's capacity message also mentions accepting the Colab terms, so
+    transient HTTP statuses take precedence over keyword matches.
+    """
+    if re.search(r"\bHTTP (502|503|504|429)\b|\b(502|503|504|429)\b|capacity|unavailable|timed? ?out", detail, re.I):
+        return True
+    return not re.search(r"\b(400|401|403)\b|entitle|not allowed|quota", detail, re.I)
+
+
 class _Terminate(Exception):
     pass
 
@@ -389,7 +400,7 @@ def cmd_run(args) -> int:
             if proc.returncode == 0:
                 break
             detail = (proc.stderr or proc.stdout).strip()[-600:]
-            if re.search(r"\b400\b|entitle|not allowed|terms", detail, re.I):
+            if not is_retryable_alloc_error(detail):
                 raise ColabError(f"cannot allocate {args.gpu}: {detail}")
             if time.time() > deadline:
                 raise ColabError(f"no {args.gpu} available after {args.wait_gpu_mins} min: {detail}")

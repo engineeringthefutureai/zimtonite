@@ -164,6 +164,17 @@ class ProgressLineTest(unittest.TestCase):
         self.assertIn("ETA ~0 min", line)
 
 
+class AllocErrorTest(unittest.TestCase):
+    def test_capacity_errors_retry_and_entitlement_errors_fail(self):
+        real_503 = ("[colab] Backend returned HTTP 503 while allocating G4. If this is a newly "
+                    "entitled or first-time Colab account, open https://colab.research.google.com/ "
+                    "once in a browser to accept the Colab Terms of Service.")
+        self.assertTrue(zt_colab.is_retryable_alloc_error(real_503))
+        self.assertTrue(zt_colab.is_retryable_alloc_error("ReadTimeout"))
+        self.assertFalse(zt_colab.is_retryable_alloc_error("HTTP 400: G4 not available on this plan"))
+        self.assertFalse(zt_colab.is_retryable_alloc_error("no entitlement for accelerator"))
+
+
 class WorkerTest(unittest.TestCase):
     def test_worker_reports_in_shard_progress(self):
         with tempfile.TemporaryDirectory() as tmp:

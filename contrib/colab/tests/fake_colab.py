@@ -65,7 +65,10 @@ def main() -> int:
 
     if args.cmd == "new":
         if bump("new_calls") <= int(os.environ.get("FAKE_COLAB_FAIL_NEW", "0")):
-            print("503 Service Unavailable: no G4 capacity", file=sys.stderr)
+            print("[colab] Backend returned HTTP 503 while allocating G4. If this is a newly "
+                  "entitled or first-time Colab account, open https://colab.research.google.com/ "
+                  "once in a browser to accept the Colab Terms of Service. Otherwise, capacity for "
+                  "this runtime may be temporarily unavailable; wait and retry.", file=sys.stderr)
             return 1
         session_dir(args.session).mkdir(parents=True, exist_ok=True)
         print(f"created session {args.session} ({args.gpu})")
