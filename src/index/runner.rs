@@ -397,10 +397,35 @@ impl JobRunner {
             }
             let prov = provider.as_ref().ok_or_else(|| {
                 ZimtoniteError::Validation(
-                    "--external-embed requires an embedding provider".to_string(),
+                    "--external-embed requires an embedding provider; pass --provider <id> or \
+                     assign one to the book"
+                        .to_string(),
                 )
             })?;
             ensure_external_provider_supported(prov)?;
+
+            // An external run costs GPU hours: refuse to silently rebuild an
+            // index that already matches this ZIM, chunker, and provider.
+            if !self.options.reindex
+                && self
+                    .jobs
+                    .find_resumable_job(book.id, self.options.mode)?
+                    .is_none()
+            {
+                let active = book_index_dir(&self.config.indexes_dir, &book.slug);
+                let up_to_date = active.join(VECTORS_FILENAME).exists()
+                    && active.join(TANTIVY_SUBDIR).exists()
+                    && read_manifest(&active)
+                        .map(|m| verify_manifest(&m, source.zim_uuid(), Some(prov)).is_ok())
+                        .unwrap_or(false);
+                if up_to_date {
+                    return Err(ZimtoniteError::Validation(format!(
+                        "'{}' already has an up-to-date keyword and semantic index for provider \
+                         '{}'; pass --reindex to rebuild it",
+                        book.slug, prov.id
+                    )));
+                }
+            }
         }
 
         let (mut job, mut ckpt) =
@@ -3508,6 +3533,18 @@ mod tests {
         assert_eq!(hits[0].chunk_id, 3, "chunk 3 was embedded as one-hot dim 3");
         assert!(!export.exists(), "export dir with article text is deleted");
         assert!(!chunk_spool_path(&cfg.spool_dir, job.id).exists());
+
+        // Run 4: nothing to do; an accidental rerun must not start a new export.
+        let err = external_runner(&cfg, &stores, &embedder, true)
+            .run(
+                "test_wiki",
+                Some("prov-1"),
+                test_source(5),
+                JobControl::new().1,
+            )
+            .await
+            .expect_err("already indexed");
+        assert!(err.to_string().contains("up-to-date"), "{err}");
     }
 
     #[tokio::test]
