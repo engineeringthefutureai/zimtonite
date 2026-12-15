@@ -218,18 +218,35 @@ def find_export_dir(spool_dir: Path, book: str) -> Path:
     return max(matches, key=lambda p: (p / MANIFEST).stat().st_mtime)
 
 
+# Per-lane state file: parallel drivers on one export (``--lane``) must not
+# see, and stop, each other's sessions.
+_LANE: str | None = None
+
+
+def state_name() -> str:
+    return f"colab_state.{_LANE}.json" if _LANE else STATE
+
+
+def lane_file(name: str) -> str:
+    """Per-lane name for a driver-local file in the export directory."""
+    if not _LANE:
+        return name
+    stem, dot, ext = name.partition(".") if not name.startswith(".") else (name, "", "")
+    return f"{stem}.{_LANE}{dot}{ext}" if dot else f"{name}.{_LANE}"
+
+
 def read_state(export_dir: Path) -> dict:
     try:
-        with open(export_dir / STATE, encoding="utf-8") as fh:
+        with open(export_dir / state_name(), encoding="utf-8") as fh:
             return json.load(fh)
     except (OSError, ValueError):
         return {}
 
 
 def write_state(export_dir: Path, state: dict) -> None:
-    tmp = export_dir / f"{STATE}.tmp"
+    tmp = export_dir / f"{state_name()}.tmp"
     tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
-    os.replace(tmp, export_dir / STATE)
+    os.replace(tmp, export_dir / state_name())
 
 
 def retry(fn, what: str, attempts: int = 3, delay: float = 10.0):
@@ -247,7 +264,7 @@ def retry(fn, what: str, attempts: int = 3, delay: float = 10.0):
 
 def read_remote_status(colab: "Colab", export_dir: Path) -> dict | None:
     """Downloads the worker's status.json via the Contents API (not the kernel)."""
-    local = export_dir / ".remote_status.json"
+    local = export_dir / lane_file("remote_status.json")
     try:
         retry(lambda: colab.download(f"{REMOTE_ROOT}/status.json", local), "read worker status", delay=5.0)
         with open(local, encoding="utf-8") as fh:
@@ -259,7 +276,7 @@ def read_remote_status(colab: "Colab", export_dir: Path) -> dict | None:
 
 def fetch_worker_log(colab: "Colab", export_dir: Path) -> None:
     """Saves worker.log from the VM next to the export and prints its tail."""
-    local = export_dir / "worker.log"
+    local = export_dir / lane_file("worker.log")
     try:
         colab.download(f"{REMOTE_ROOT}/worker.log", local)
     except ColabError as err:
@@ -661,6 +678,8 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--colab", default=os.environ.get("ZT_COLAB_CLI", "colab"),
                        help="colab CLI command (default: colab)")
         p.add_argument("-v", "--verbose", action="store_true")
+        p.add_argument("--lane", help="name for one of several parallel drivers on the same "
+                                      "export (separate session state)")
 
     run = sub.add_parser("run", help="embed missing shards on a Colab GPU")
     common(run)
@@ -709,6 +728,10 @@ def main(argv: list[str] | None = None) -> int:
     cl.set_defaults(func=cmd_cleanup)
 
     args = ap.parse_args(argv)
+    global _LANE
+    _LANE = args.lane
+    if _LANE and not re.fullmatch(r"[A-Za-z0-9_-]+", _LANE):
+        raise SystemExit("--lane: use letters, digits, '-' or '_'")
     return args.func(args)
 
 

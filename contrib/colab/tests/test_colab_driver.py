@@ -134,6 +134,19 @@ class DriverTest(unittest.TestCase):
         self.assertEqual(self.run_driver("--shards", "0,2"), 0, self.output)
         self.assertIn("zimtonite index test_book --external-embed", self.output)
 
+    def test_lanes_keep_separate_state_and_do_not_stop_each_other(self):
+        make_export(self.export)
+        # Lane "a" has a live session recorded; lane "b" must leave it alone.
+        (self.export / "colab_state.a.json").write_text(json.dumps({"session": "zt-lane-a"}))
+        self.assertEqual(self.run_driver("--lane", "b", "--shards", "0-1"), 0, self.output)
+        self.assertNotIn(["stop", "-s", "zt-lane-a"], [c[:3] for c in self.calls()])
+        self.assertTrue((self.export / "colab_state.b.json").exists())
+        self.assertEqual(json.loads((self.export / "colab_state.a.json").read_text())["session"],
+                         "zt-lane-a")
+        self.assertEqual(self.run_driver("--lane", "c", "--shards", "2"), 0, self.output)
+        self.assertIn("zimtonite index test_book --external-embed", self.output)
+        zt_colab._LANE = None
+
     def test_nothing_to_do_does_not_provision(self):
         make_export(self.export, shards=1)
         self.assertEqual(self.run_driver(), 0)
