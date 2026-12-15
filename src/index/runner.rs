@@ -1272,11 +1272,17 @@ impl JobRunner {
 
             // Probe any down endpoints whose backoff deadline has elapsed.
             for (_idx, url, probe_res) in pool.probe_due_endpoints().await {
-                if let Ok(res) = probe_res {
-                    if res.reachable {
+                match probe_res {
+                    Ok(res) if res.reachable => {
                         let msg = format!("batch embedding endpoint online: {url}");
                         let _ = self.jobs.append_job_log(job.id, "info", &msg);
                         self.emit_progress(job, Some(ckpt), chunk_tracker.rate(), None, Some(msg));
+                    }
+                    Ok(_) => {
+                        job.last_error = Some(format!("{url}: probe reported unreachable"));
+                    }
+                    Err(err) => {
+                        job.last_error = Some(format!("{url}: {err}"));
                     }
                 }
             }
@@ -1510,8 +1516,9 @@ impl JobRunner {
                 }
 
                 let wait_secs = self.options.batch_probe_interval.as_secs().max(1);
+                let detail = job.last_error.as_deref().unwrap_or("unreachable");
                 let msg = format!(
-                    "all {} batch embedding endpoint(s) unavailable; waiting and probing every {}s",
+                    "all {} batch embedding endpoint(s) unavailable; waiting and probing every {}s (last error: {detail})",
                     pool.endpoint_count(),
                     wait_secs
                 );
@@ -1730,15 +1737,19 @@ impl JobRunner {
                 Err(err) if err.is_embedding_unavailable() => {
                     job.error_count += 1;
                     job.retry_count += 1;
-                    job.last_error = Some(err.to_string());
+                    job.last_error = Some(format!("{}: {err}", res.ep_url));
                     pool.mark_down(res.ep_idx, err.to_string());
-                    let _ = self.jobs.append_job_log(
-                        job.id,
-                        "warn",
-                        &format!(
-                            "batch endpoint {} unavailable (re-queueing wave {} batch): {err}",
-                            res.ep_url, res.batch.wave_seq
-                        ),
+                    let msg = format!(
+                        "batch endpoint {} unavailable (re-queueing wave {} batch): {err}",
+                        res.ep_url, res.batch.wave_seq
+                    );
+                    let _ = self.jobs.append_job_log(job.id, "warn", &msg);
+                    self.emit_progress(
+                        job,
+                        Some(ckpt),
+                        chunk_tracker.rate(),
+                        None,
+                        Some(format!("endpoint {} unavailable: {err}", res.ep_url)),
                     );
                     pending.push_front(res.batch);
                     batch_size = (batch_size / 2).max(self.options.min_embed_batch_size.max(1));
@@ -1752,14 +1763,21 @@ impl JobRunner {
                     }
                     consecutive_errors += 1;
                     job.error_count += 1;
-                    job.last_error = Some(err.to_string());
-                    let _ = self.jobs.append_job_log(
-                        job.id,
-                        "warn",
-                        &format!(
-                            "embedding error from {} (consecutive={consecutive_errors}): {err}",
-                            res.ep_url
-                        ),
+                    job.last_error = Some(format!("{}: {err}", res.ep_url));
+                    let msg = format!(
+                        "embedding error from {} (consecutive={consecutive_errors}): {err}",
+                        res.ep_url
+                    );
+                    let _ = self.jobs.append_job_log(job.id, "warn", &msg);
+                    self.emit_progress(
+                        job,
+                        Some(ckpt),
+                        chunk_tracker.rate(),
+                        None,
+                        Some(format!(
+                            "embedding error from {} ({consecutive_errors}/{}): {err}",
+                            res.ep_url, self.options.max_consecutive_errors
+                        )),
                     );
                     pending.push_front(res.batch);
                     batch_size = (batch_size / 2).max(self.options.min_embed_batch_size.max(1));
