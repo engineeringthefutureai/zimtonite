@@ -140,6 +140,18 @@ pub struct IndexArgs {
         value_name = "MODEL"
     )]
     pub batch_model: Option<String>,
+
+    /// Embed offline on an external GPU (e.g. Google Colab) instead of over HTTP.
+    ///
+    /// Stage 3 exports prompt shards to `spool/<job_id>.colab/` and pauses until
+    /// `contrib/colab/zt_colab.py` returns vector shards; rerun the same command
+    /// to ingest them and activate the index. Requires `--mode full`.
+    #[arg(long, default_value_t = false)]
+    pub external_embed: bool,
+
+    /// Chunks per exported shard for `--external-embed`.
+    #[arg(long, value_name = "N")]
+    pub external_shard_chunks: Option<usize>,
 }
 
 /// Arguments for `zimtonite eval`.
@@ -508,6 +520,27 @@ admin_password_hash = "$argon2id$v=19$m=19456,t=2,p=1$abc$xyz"
                 assert_eq!(args.max_batch_tokens, Some(32768));
                 assert_eq!(args.batch_api_key.as_deref(), Some("secret-batch-key"));
                 assert_eq!(args.batch_model.as_deref(), Some("google/embeddinggemma-2"));
+                assert!(!args.external_embed);
+            }
+            other => panic!("expected index subcommand, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_index_external_embed_flags() {
+        let cli = Cli::try_parse_from([
+            "zimtonite",
+            "index",
+            "wiki_en",
+            "--external-embed",
+            "--external-shard-chunks",
+            "50000",
+        ])
+        .expect("index cli parses");
+        match cli.command {
+            Command::Index(args) => {
+                assert!(args.external_embed);
+                assert_eq!(args.external_shard_chunks, Some(50_000));
             }
             other => panic!("expected index subcommand, got {other:?}"),
         }

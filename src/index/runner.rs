@@ -18,7 +18,12 @@ use crate::config::Config;
 use crate::embed::{truncate_and_l2_normalize, EmbeddingClient};
 use crate::error::{Result, ZimtoniteError};
 use crate::index::batch_pool::BatchEndpointPool;
-use crate::index::external::format_chunk_for_embedding;
+use crate::index::external::{
+    ensure_external_provider_supported, export_chunk_shards, external_embed_dir,
+    format_chunk_for_embedding, order_shard_vectors, read_chunk_shard_ids, read_external_manifest,
+    read_vector_shard, verify_external_manifest, write_external_manifest, ExportHeader,
+    ExternalManifest, ReferenceSample, DEFAULT_EXTERNAL_SHARD_CHUNKS,
+};
 use crate::index::manifest::{
     book_index_dir, book_staging_dir_for_mode, promote_staging_item, read_manifest,
     verify_manifest, write_manifest_atomic, MANIFEST_FILENAME, TANTIVY_SUBDIR, VECTORS_FILENAME,
@@ -172,6 +177,13 @@ pub struct JobRunnerOptions {
     /// `None` (default) waits and probes periodically indefinitely so jobs
     /// survive on-demand batch workers being offline for hours or days.
     pub max_unavailable_probe_rounds: Option<usize>,
+    /// Replace HTTP Stage 3 with offline external embedding (e.g. Google Colab).
+    ///
+    /// Requires [`JobMode::Full`]. Once set on a job it is persisted in the
+    /// checkpoint, so later resumes keep using the external path.
+    pub external_embed: bool,
+    /// Chunks per exported shard for `external_embed`.
+    pub external_shard_chunks: usize,
 }
 
 impl Default for JobRunnerOptions {
@@ -198,6 +210,8 @@ impl Default for JobRunnerOptions {
             reindex: false,
             batch_probe_interval: Duration::from_secs(60),
             max_unavailable_probe_rounds: None,
+            external_embed: false,
+            external_shard_chunks: DEFAULT_EXTERNAL_SHARD_CHUNKS,
         }
     }
 }
@@ -241,6 +255,9 @@ pub struct JobCheckpoint {
     pub cost_confirmed: bool,
     /// Whether Stage 2 already published keyword search live.
     pub keyword_activated: bool,
+    /// Stage 3 runs through offline external embedding shards instead of HTTP.
+    #[serde(default)]
+    pub external_embed: bool,
 }
 
 /// Exponential moving average throughput and ETA calculator.
@@ -371,10 +388,35 @@ impl JobRunner {
             }
         };
 
+        if self.options.external_embed {
+            if self.options.mode != JobMode::Full {
+                return Err(ZimtoniteError::Validation(
+                    "--external-embed requires --mode full (Stage 2 must write the chunk spool)"
+                        .to_string(),
+                ));
+            }
+            let prov = provider.as_ref().ok_or_else(|| {
+                ZimtoniteError::Validation(
+                    "--external-embed requires an embedding provider".to_string(),
+                )
+            })?;
+            ensure_external_provider_supported(prov)?;
+        }
+
         let (mut job, mut ckpt) =
             self.load_or_create_job(&book, requested_provider_id.as_deref())?;
         if self.options.confirm_cost {
             ckpt.cost_confirmed = true;
+        }
+        if self.options.external_embed && !ckpt.external_embed {
+            if ckpt.chunks_embedded > 0 && job.stage == JobStage::Embed {
+                return Err(ZimtoniteError::Validation(format!(
+                    "job {} already embedded {} chunks over HTTP; rerun without --external-embed \
+                     or start over with --reindex",
+                    job.id, ckpt.chunks_embedded
+                )));
+            }
+            ckpt.external_embed = true;
         }
 
         job.status = JobStatus::Running;
@@ -505,8 +547,13 @@ impl JobRunner {
                     let prov = provider.ok_or_else(|| {
                         ZimtoniteError::Index("stage Embed requires a provider".to_string())
                     })?;
-                    if let Some(stopped) = self.stage_embed(prov, &source, job, ckpt, token).await?
-                    {
+                    let stopped = if ckpt.external_embed {
+                        self.stage_embed_external(book, prov, &source, job, ckpt, token)
+                            .await?
+                    } else {
+                        self.stage_embed(prov, &source, job, ckpt, token).await?
+                    };
+                    if let Some(stopped) = stopped {
                         return Ok(stopped);
                     }
                 }
@@ -1828,6 +1875,200 @@ impl JobRunner {
         Ok(None)
     }
 
+    /// Stage 3 (external): export prompt shards once, ingest any returned vector
+    /// shards in order, then either continue to Stage 4 or pause awaiting more.
+    async fn stage_embed_external(
+        &self,
+        book: &BookRecord,
+        provider: &ProviderConfig,
+        source: &Arc<dyn ChunkSource>,
+        job: &mut JobRecord,
+        ckpt: &mut JobCheckpoint,
+        token: &CancellationToken,
+    ) -> Result<Option<JobRecord>> {
+        ensure_external_provider_supported(provider)?;
+        let export_dir = external_embed_dir(&self.config.spool_dir, job.id);
+        job.stage = JobStage::Embed;
+        job.items_total = ckpt.chunks_spooled;
+        job.items_done = ckpt.chunks_embedded;
+        ckpt.stage = Some(JobStage::Embed);
+
+        let manifest = match read_external_manifest(&export_dir)? {
+            Some(existing) => existing,
+            None => {
+                self.export_external_shards(book, provider, source, job, ckpt, &export_dir)
+                    .await?
+            }
+        };
+        verify_external_manifest(
+            &manifest,
+            job.id,
+            source.zim_uuid(),
+            CURRENT_CHUNKER_VERSION,
+            provider,
+            ckpt.chunks_spooled,
+        )?;
+
+        let config = self.config.clone();
+        let jobs = Arc::clone(&self.jobs);
+        let progress_tx = self.progress_tx.clone();
+        let token = token.clone();
+        let dims = provider.dimensions;
+        let mut job_owned = job.clone();
+        let mut ckpt_owned = ckpt.clone();
+        let dir = export_dir.clone();
+        let (out_job, out_ckpt, outcome) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let outcome = ingest_external_vectors(
+                &jobs,
+                &progress_tx,
+                &config,
+                &dir,
+                &manifest,
+                dims,
+                &mut job_owned,
+                &mut ckpt_owned,
+                &token,
+            )?;
+            Ok((job_owned, ckpt_owned, outcome))
+        })
+        .await
+        .map_err(|err| {
+            ZimtoniteError::Internal(format!("external ingest task panicked: {err}"))
+        })??;
+        *job = out_job;
+        *ckpt = out_ckpt;
+
+        match outcome {
+            ExternalIngestOutcome::Stopped(stopped) => Ok(Some(stopped)),
+            ExternalIngestOutcome::Waiting {
+                ingested_shards,
+                total_shards,
+            } => {
+                let reason = format!(
+                    "awaiting external vectors: {ingested_shards}/{total_shards} shards ingested; \
+                     run `contrib/colab/zt_colab.py run {}` then rerun this command",
+                    export_dir.display()
+                );
+                job.status = JobStatus::Paused;
+                job.last_error = Some(reason.clone());
+                self.save_checkpoint(job, ckpt, Some(reason.clone()))?;
+                self.jobs.append_job_log(job.id, "info", &reason)?;
+                Ok(Some(job.clone()))
+            }
+            ExternalIngestOutcome::Complete => {
+                job.last_error = None;
+                job.stage = JobStage::VectorIndex;
+                job.items_done = 0;
+                job.items_total = ckpt.chunks_embedded;
+                ckpt.stage = Some(JobStage::VectorIndex);
+                self.jobs.append_job_log(
+                    job.id,
+                    "info",
+                    &format!(
+                        "external vectors ingested for {} chunks",
+                        ckpt.chunks_embedded
+                    ),
+                )?;
+                self.save_checkpoint(job, ckpt, Some("building vector index".into()))?;
+                Ok(None)
+            }
+        }
+    }
+
+    async fn export_external_shards(
+        &self,
+        book: &BookRecord,
+        provider: &ProviderConfig,
+        source: &Arc<dyn ChunkSource>,
+        job: &mut JobRecord,
+        ckpt: &JobCheckpoint,
+        export_dir: &Path,
+    ) -> Result<ExternalManifest> {
+        let msg = format!(
+            "exporting {} chunks for external embedding to {}",
+            ckpt.chunks_spooled,
+            export_dir.display()
+        );
+        self.jobs.append_job_log(job.id, "info", &msg)?;
+        self.save_checkpoint(job, ckpt, Some(msg))?;
+
+        let spool_path = chunk_spool_path(&self.config.spool_dir, job.id);
+        let out_dir = export_dir.to_path_buf();
+        let job_id = job.id;
+        let slug = book.slug.clone();
+        let zim_uuid = source.zim_uuid().to_string();
+        let prov = provider.clone();
+        let total = ckpt.chunks_spooled;
+        let shard_chunks = self.options.external_shard_chunks;
+        let (mut manifest, samples) = tokio::task::spawn_blocking(move || {
+            let header = ExportHeader {
+                job_id,
+                book_slug: &slug,
+                zim_uuid: &zim_uuid,
+                chunker_version: CURRENT_CHUNKER_VERSION,
+                provider: &prov,
+            };
+            export_chunk_shards(&spool_path, &out_dir, &header, total, shard_chunks)
+        })
+        .await
+        .map_err(|err| {
+            ZimtoniteError::Internal(format!("external export task panicked: {err}"))
+        })??;
+
+        // Reference vectors come from the *online* endpoint that embeds queries in
+        // production, so the remote parity gate compares against what search uses.
+        if !samples.is_empty() {
+            let bodies: Vec<String> = samples.iter().map(|s| s.body.clone()).collect();
+            let embedded = match self.embedders.create_client(provider).await {
+                Ok(client) => client.embed_documents(&bodies).await,
+                Err(err) => Err(err),
+            };
+            match embedded {
+                Ok(vectors) if vectors.len() == samples.len() => {
+                    manifest.reference_samples = samples
+                        .into_iter()
+                        .zip(vectors)
+                        .map(|(s, vector)| ReferenceSample {
+                            chunk_id: s.chunk_id,
+                            prompt: s.prompt,
+                            vector,
+                        })
+                        .collect();
+                }
+                Ok(vectors) => {
+                    let warn = format!(
+                        "reference sample embedding returned {} vectors for {} prompts; \
+                         exporting without parity samples",
+                        vectors.len(),
+                        samples.len()
+                    );
+                    self.jobs.append_job_log(job.id, "warn", &warn)?;
+                }
+                Err(err) => {
+                    let warn = format!(
+                        "could not embed parity reference samples via {} ({err}); exporting \
+                         without them (the Colab worker will require --allow-no-parity)",
+                        provider.base_url
+                    );
+                    self.jobs.append_job_log(job.id, "warn", &warn)?;
+                }
+            }
+        }
+
+        write_external_manifest(export_dir, &manifest)?;
+        let done = format!(
+            "exported {} shards ({} chunks, ~{} tokens, {} parity samples) to {}",
+            manifest.shards.len(),
+            manifest.total_chunks,
+            manifest.total_tokens_estimated,
+            manifest.reference_samples.len(),
+            export_dir.display()
+        );
+        self.jobs.append_job_log(job.id, "info", &done)?;
+        self.save_checkpoint(job, ckpt, Some(done))?;
+        Ok(manifest)
+    }
+
     async fn stage_vector_index(
         &self,
         book: &BookRecord,
@@ -2173,6 +2414,91 @@ impl JobRunner {
             message,
         );
     }
+}
+
+/// Result of one external vector ingest pass.
+enum ExternalIngestOutcome {
+    /// Every shard is ingested into the `.vecs` spool.
+    Complete,
+    /// The next shard's vectors have not arrived yet.
+    Waiting {
+        ingested_shards: usize,
+        total_shards: usize,
+    },
+    /// Pause or cancel was requested.
+    Stopped(JobRecord),
+}
+
+/// Appends available external vector shards to the `.vecs` spool in shard order,
+/// checkpointing `chunks_embedded` after each shard.
+#[allow(clippy::too_many_arguments)]
+fn ingest_external_vectors(
+    jobs: &Arc<dyn JobStore>,
+    progress_tx: &broadcast::Sender<JobProgressEvent>,
+    config: &Config,
+    export_dir: &Path,
+    manifest: &ExternalManifest,
+    dims: u32,
+    job: &mut JobRecord,
+    ckpt: &mut JobCheckpoint,
+    token: &CancellationToken,
+) -> Result<ExternalIngestOutcome> {
+    let vec_path = vector_spool_path(&config.spool_dir, job.id);
+    let mut writer = VectorSpoolWriter::create_or_resume(&vec_path, dims, ckpt.chunks_embedded)?;
+    let total_shards = manifest.shards.len();
+
+    for (pos, shard) in manifest.shards.iter().enumerate() {
+        let shard_end = shard.first_chunk + shard.chunks_count;
+        if shard_end <= ckpt.chunks_embedded {
+            continue;
+        }
+        if let Some(stopped) = check_control_with(jobs, progress_tx, config, job, ckpt, token)? {
+            return Ok(ExternalIngestOutcome::Stopped(stopped));
+        }
+        let vectors_path = export_dir.join(&shard.vectors_file);
+        if !vectors_path.exists() {
+            return Ok(ExternalIngestOutcome::Waiting {
+                ingested_shards: pos,
+                total_shards,
+            });
+        }
+
+        let label = format!("external shard {}", shard.vectors_file);
+        let ids = read_chunk_shard_ids(&export_dir.join(&shard.chunks_file))?;
+        if ids.len() as u64 != shard.chunks_count {
+            return Err(ZimtoniteError::Index(format!(
+                "{label}: chunk shard has {} ids, manifest says {}",
+                ids.len(),
+                shard.chunks_count
+            )));
+        }
+        let vectors = read_vector_shard(&vectors_path, dims)
+            .map_err(|err| ZimtoniteError::Index(format!("{label}: {err}")))?;
+        let ordered = order_shard_vectors(&ids, vectors, &label)?;
+        let skip = usize::try_from(ckpt.chunks_embedded.saturating_sub(shard.first_chunk))
+            .unwrap_or(usize::MAX);
+        for (chunk_id, vector) in ordered.iter().skip(skip) {
+            writer.append(*chunk_id, vector)?;
+        }
+        writer.flush()?;
+
+        ckpt.chunks_embedded = shard_end;
+        job.items_done = shard_end;
+        job.tokens_processed += shard.tokens_estimated;
+        save_checkpoint_with(
+            jobs,
+            progress_tx,
+            job,
+            ckpt,
+            0.0,
+            None,
+            Some(format!(
+                "ingested external vector shard {}/{total_shards}",
+                pos + 1
+            )),
+        )?;
+    }
+    Ok(ExternalIngestOutcome::Complete)
 }
 
 fn check_control_with(
@@ -3041,6 +3367,184 @@ mod tests {
             }
         }
         assert!(saw_completed);
+    }
+
+    fn external_runner(
+        cfg: &Config,
+        stores: &Arc<MemStores>,
+        embedder: &Arc<MockEmbedder>,
+        external_embed: bool,
+    ) -> JobRunner {
+        let opts = JobRunnerOptions {
+            keyword_batch_articles: 2,
+            external_embed,
+            external_shard_chunks: 2,
+            ..Default::default()
+        };
+        JobRunner::new(
+            cfg.clone(),
+            stores.clone(),
+            stores.clone(),
+            stores.clone(),
+            Arc::new(MockFactory(embedder.clone())),
+            opts,
+        )
+    }
+
+    fn write_fake_colab_vectors(dir: &Path, shard: &crate::index::ExternalShard, dims: u32) {
+        use crate::index::external::{read_chunk_shard_ids, write_vector_shard, VectorShardDtype};
+        let ids = read_chunk_shard_ids(&dir.join(&shard.chunks_file)).expect("ids");
+        // Reverse order: ingest must re-order by the chunk shard.
+        let records: Vec<(u64, Vec<f32>)> = ids
+            .iter()
+            .rev()
+            .map(|&id| {
+                let mut v = vec![0.0_f32; dims as usize];
+                v[(id as usize) % dims as usize] = 1.0;
+                (id, v)
+            })
+            .collect();
+        write_vector_shard(
+            &dir.join(&shard.vectors_file),
+            dims,
+            VectorShardDtype::F16,
+            &records,
+        )
+        .expect("write vecs");
+    }
+
+    #[tokio::test]
+    async fn external_embed_exports_pauses_ingests_and_activates() {
+        let dir = TempDir::new().expect("temp dir");
+        let cfg = Config::with_data_dir(dir.path()).expect("cfg");
+        let mut prov = test_provider(false);
+        prov.doc_prefix = Some("title: none | text: ".to_string());
+        let stores = MemStores::new(test_book(), Some(prov.clone()));
+        let embedder = Arc::new(MockEmbedder {
+            cfg: prov.clone(),
+            fail_always: AtomicBool::new(false),
+            fail_once_at_call: None,
+            calls: AtomicUsize::new(0),
+            pause_after_calls: None,
+        });
+
+        // Run 1: Stage 1-2, export, pause awaiting vectors. Only the parity
+        // reference batch may hit the HTTP embedder.
+        let job = external_runner(&cfg, &stores, &embedder, true)
+            .run(
+                "test_wiki",
+                Some("prov-1"),
+                test_source(5),
+                JobControl::new().1,
+            )
+            .await
+            .expect("run 1");
+        assert_eq!(job.status, JobStatus::Paused);
+        assert_eq!(job.stage, JobStage::Embed);
+        assert!(job
+            .last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("0/3 shards"));
+        assert_eq!(embedder.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(stores.get_book_by_id(1).index_status, IndexStatus::Keyword);
+
+        let export = external_embed_dir(&cfg.spool_dir, job.id);
+        let manifest = read_external_manifest(&export)
+            .expect("read")
+            .expect("manifest");
+        assert_eq!(manifest.shards.len(), 3);
+        assert_eq!(manifest.reference_samples.len(), 5);
+        assert!(manifest.reference_samples[0]
+            .prompt
+            .starts_with("title: none | text: Article 0 - Introduction"));
+
+        // Run 2 (flag omitted: external mode is sticky): one shard ingested.
+        write_fake_colab_vectors(&export, &manifest.shards[0], prov.dimensions);
+        let job = external_runner(&cfg, &stores, &embedder, false)
+            .run(
+                "test_wiki",
+                Some("prov-1"),
+                test_source(5),
+                JobControl::new().1,
+            )
+            .await
+            .expect("run 2");
+        assert_eq!(job.status, JobStatus::Paused);
+        assert!(job
+            .last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("1/3 shards"));
+        assert_eq!(job.items_done, 2);
+        assert_eq!(
+            embedder.calls.load(Ordering::SeqCst),
+            1,
+            "no HTTP embedding"
+        );
+
+        // Run 3: the rest arrive; Stage 4-5 activate and clean the export dir.
+        for shard in &manifest.shards[1..] {
+            write_fake_colab_vectors(&export, shard, prov.dimensions);
+        }
+        let job = external_runner(&cfg, &stores, &embedder, true)
+            .run(
+                "test_wiki",
+                Some("prov-1"),
+                test_source(5),
+                JobControl::new().1,
+            )
+            .await
+            .expect("run 3");
+        assert_eq!(job.status, JobStatus::Completed);
+        assert_eq!(stores.get_book_by_id(1).index_status, IndexStatus::Semantic);
+        let active = book_index_dir(&cfg.indexes_dir, "test_wiki");
+        assert_eq!(read_manifest(&active).expect("manifest").chunk_count, 5);
+        let index = VectorBookIndex::view(&active.join(VECTORS_FILENAME), NormalizationKind::L2)
+            .expect("view");
+        let mut probe = vec![0.0_f32; prov.dimensions as usize];
+        probe[3] = 1.0;
+        let hits = index.search(&probe, 1).expect("search");
+        assert_eq!(hits[0].chunk_id, 3, "chunk 3 was embedded as one-hot dim 3");
+        assert!(!export.exists(), "export dir with article text is deleted");
+        assert!(!chunk_spool_path(&cfg.spool_dir, job.id).exists());
+    }
+
+    #[tokio::test]
+    async fn external_embed_rejects_non_full_mode() {
+        let dir = TempDir::new().expect("temp dir");
+        let cfg = Config::with_data_dir(dir.path()).expect("cfg");
+        let prov = test_provider(false);
+        let stores = MemStores::new(test_book(), Some(prov.clone()));
+        let embedder: Arc<dyn EmbeddingClient> = Arc::new(MockEmbedder {
+            cfg: prov,
+            fail_always: AtomicBool::new(false),
+            fail_once_at_call: None,
+            calls: AtomicUsize::new(0),
+            pause_after_calls: None,
+        });
+        let runner = JobRunner::new(
+            cfg,
+            stores.clone(),
+            stores.clone(),
+            stores.clone(),
+            Arc::new(MockFactory(embedder)),
+            JobRunnerOptions {
+                mode: JobMode::SemanticOnly,
+                external_embed: true,
+                ..Default::default()
+            },
+        );
+        let err = runner
+            .run(
+                "test_wiki",
+                Some("prov-1"),
+                test_source(2),
+                JobControl::new().1,
+            )
+            .await
+            .expect_err("semantic mode rejected");
+        assert!(err.to_string().contains("--mode full"));
     }
 
     #[tokio::test]

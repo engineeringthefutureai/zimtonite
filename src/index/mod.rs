@@ -176,8 +176,12 @@ pub async fn run_index_job(config: &Config, args: &IndexArgs) -> Result<JobRecor
         confirm_cost: args.confirm_cost,
         max_cost_usd: args.max_cost_usd,
         reindex: args.reindex,
+        external_embed: args.external_embed,
         ..Default::default()
     };
+    if let Some(shard_chunks) = args.external_shard_chunks {
+        options.external_shard_chunks = shard_chunks.clamp(1_000, 2_000_000);
+    }
     if let Some(threads) = args.threads {
         options.worker_threads = threads.clamp(1, 32);
     }
@@ -235,6 +239,11 @@ pub async fn run_index_job(config: &Config, args: &IndexArgs) -> Result<JobRecor
         format_cli_count(record.tokens_processed),
         record.spend_usd,
     );
+    if record.status == JobStatus::Paused {
+        if let Some(reason) = record.last_error.as_deref() {
+            eprintln!("[paused] {reason}");
+        }
+    }
     Ok(record)
 }
 
