@@ -10,7 +10,7 @@ RUN apt-get update \
 
 WORKDIR /build
 
-ARG CARGO_BUILD_JOBS=""
+ARG CARGO_BUILD_JOBS=default
 ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
 
 # Pre-build dependencies in a cacheable layer.
