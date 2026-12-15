@@ -1070,6 +1070,7 @@ impl JobRunner {
         let mut last_chunk_tick = Instant::now();
         let mut last_entry_tick = Instant::now();
         let mut pending_rate_chunks = 0_u64;
+        let mut pending_rate_entries = 0_u64;
         let mut last_ckpt_at = Instant::now();
         let mut chunks_since_ckpt = 0_u64;
         let mut last_log = Instant::now();
@@ -1585,7 +1586,10 @@ impl JobRunner {
                     pending_rate_chunks += res.batch.records.len() as u64;
                     let now = Instant::now();
                     let wall_chunk_dt = now.saturating_duration_since(last_chunk_tick);
-                    if wall_chunk_dt >= Duration::from_millis(250) {
+                    if wall_chunk_dt >= Duration::from_secs(1)
+                        || (chunk_tracker.rate() == 0.0
+                            && wall_chunk_dt >= Duration::from_millis(50))
+                    {
                         chunk_tracker.record(pending_rate_chunks, wall_chunk_dt);
                         pending_rate_chunks = 0;
                         last_chunk_tick = now;
@@ -1635,10 +1639,17 @@ impl JobRunner {
                             job.items_done = u64::from(ckpt.embed_next_entry_idx);
                             let entries_delta =
                                 u64::from(wave.next_entry_idx.saturating_sub(prev_entry_idx));
-                            if entries_delta > 0 {
+                            pending_rate_entries += entries_delta;
+                            if pending_rate_entries > 0 {
                                 let entry_dt = now.saturating_duration_since(last_entry_tick);
-                                entry_tracker.record(entries_delta, entry_dt);
-                                last_entry_tick = now;
+                                if entry_dt >= Duration::from_secs(1)
+                                    || (entry_tracker.rate() == 0.0
+                                        && entry_dt >= Duration::from_millis(50))
+                                {
+                                    entry_tracker.record(pending_rate_entries, entry_dt);
+                                    pending_rate_entries = 0;
+                                    last_entry_tick = now;
+                                }
                             }
                         } else {
                             job.items_done = ckpt.chunks_embedded;
@@ -1649,12 +1660,6 @@ impl JobRunner {
                     }
 
                     if committed_any_wave {
-                        if pending_rate_chunks > 0 {
-                            let rem_dt = now.saturating_duration_since(last_chunk_tick);
-                            chunk_tracker.record(pending_rate_chunks, rem_dt);
-                            pending_rate_chunks = 0;
-                            last_chunk_tick = now;
-                        }
                         if batch_size < self.options.max_embed_batch_size {
                             batch_size = (batch_size * 2).min(self.options.max_embed_batch_size);
                         }
