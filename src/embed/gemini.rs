@@ -329,6 +329,7 @@ mod tests {
             name: "Gemini Embedding 2".to_string(),
             adapter: ProviderAdapter::Gemini,
             base_url,
+            batch_urls: Vec::new(),
             model: "gemini-embedding-2-preview".to_string(),
             dimensions: 768,
             api_key,

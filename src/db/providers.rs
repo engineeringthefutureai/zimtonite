@@ -9,24 +9,26 @@ use crate::db::{from_sql_u32, Database};
 use crate::error::Result;
 use crate::types::{ProviderAdapter, ProviderConfig};
 
-const PROVIDER_SELECT_COLS: &str = "id, name, adapter, base_url, model, dimensions, api_key, \
-    is_cloud, query_prefix, doc_prefix, cost_per_million_tokens";
+const PROVIDER_SELECT_COLS: &str = "id, name, adapter, base_url, batch_urls, model, dimensions, \
+    api_key, is_cloud, query_prefix, doc_prefix, cost_per_million_tokens";
 
 impl Database {
     /// Inserts or updates an embedding provider configuration.
     pub fn upsert_provider(&self, provider: &ProviderConfig) -> Result<()> {
         let now = Utc::now().to_rfc3339();
+        let batch_urls_json = serde_json::to_string(&provider.normalized_batch_urls())?;
         self.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO providers (
-                    id, name, adapter, base_url, model, dimensions, api_key,
+                    id, name, adapter, base_url, batch_urls, model, dimensions, api_key,
                     is_cloud, query_prefix, doc_prefix, cost_per_million_tokens,
                     created_at, updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)
                 ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
                     adapter = excluded.adapter,
                     base_url = excluded.base_url,
+                    batch_urls = excluded.batch_urls,
                     model = excluded.model,
                     dimensions = excluded.dimensions,
                     api_key = excluded.api_key,
@@ -40,6 +42,7 @@ impl Database {
                     provider.name,
                     provider.adapter.as_str(),
                     provider.base_url,
+                    batch_urls_json,
                     provider.model,
                     i64::from(provider.dimensions),
                     provider.api_key,
@@ -93,20 +96,27 @@ fn row_to_provider(row: &Row<'_>) -> rusqlite::Result<Result<ProviderConfig>> {
     let name: String = row.get(1)?;
     let adapter_raw: String = row.get(2)?;
     let base_url: String = row.get(3)?;
-    let model: String = row.get(4)?;
-    let dimensions_raw: i64 = row.get(5)?;
-    let api_key: Option<String> = row.get(6)?;
-    let is_cloud_raw: i64 = row.get(7)?;
-    let query_prefix: Option<String> = row.get(8)?;
-    let doc_prefix: Option<String> = row.get(9)?;
-    let cost_per_million_tokens: Option<f64> = row.get(10)?;
+    let batch_urls_raw: String = row.get(4)?;
+    let model: String = row.get(5)?;
+    let dimensions_raw: i64 = row.get(6)?;
+    let api_key: Option<String> = row.get(7)?;
+    let is_cloud_raw: i64 = row.get(8)?;
+    let query_prefix: Option<String> = row.get(9)?;
+    let doc_prefix: Option<String> = row.get(10)?;
+    let cost_per_million_tokens: Option<f64> = row.get(11)?;
 
     Ok((|| {
+        let batch_urls: Vec<String> = if batch_urls_raw.trim().is_empty() {
+            Vec::new()
+        } else {
+            serde_json::from_str(&batch_urls_raw)?
+        };
         Ok(ProviderConfig {
             id,
             name,
             adapter: ProviderAdapter::from_str(&adapter_raw)?,
             base_url,
+            batch_urls,
             model,
             dimensions: from_sql_u32(dimensions_raw)?,
             api_key,

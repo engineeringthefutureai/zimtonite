@@ -249,8 +249,14 @@ pub struct ProviderConfig {
     pub name: String,
     /// Wire protocol adapter.
     pub adapter: ProviderAdapter,
-    /// Base URL for the embedding API.
+    /// Base URL for the online search embedding API.
     pub base_url: String,
+    /// Optional separate base URLs for Stage 3 batch indexing jobs.
+    ///
+    /// When empty, batch indexing reuses `base_url`. When populated, indexing distributes
+    /// batches concurrently across all reachable endpoints and waits/probes if unavailable.
+    #[serde(default)]
+    pub batch_urls: Vec<String>,
     /// Model identifier sent to the embedding server.
     pub model: String,
     /// Output vector dimensionality stored in usearch (e.g., 256 or 768).
@@ -267,6 +273,48 @@ pub struct ProviderConfig {
     pub cost_per_million_tokens: Option<f64>,
 }
 
+impl ProviderConfig {
+    /// Returns trimmed, non-empty, deduplicated dedicated batch URLs preserving order.
+    pub fn normalized_batch_urls(&self) -> Vec<String> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for raw in &self.batch_urls {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                out.push(trimmed.to_string());
+            }
+        }
+        out
+    }
+
+    /// Returns true if one or more dedicated batch embedding URLs are configured.
+    pub fn has_dedicated_batch_urls(&self) -> bool {
+        !self.normalized_batch_urls().is_empty()
+    }
+
+    /// Returns the batch embedding endpoints for Stage 3 indexing: dedicated `batch_urls`
+    /// if configured, otherwise falling back to `[base_url]`.
+    pub fn effective_batch_urls(&self) -> Vec<String> {
+        let dedicated = self.normalized_batch_urls();
+        if !dedicated.is_empty() {
+            return dedicated;
+        }
+        let primary = self.base_url.trim();
+        if primary.is_empty() {
+            Vec::new()
+        } else {
+            vec![primary.to_string()]
+        }
+    }
+
+    /// Clones this configuration pointing at a specific endpoint `base_url`.
+    pub fn with_base_url(&self, base_url: impl Into<String>) -> Self {
+        let mut cloned = self.clone();
+        cloned.base_url = base_url.into();
+        cloned
+    }
+}
+
 impl fmt::Debug for ProviderConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ProviderConfig")
@@ -274,6 +322,7 @@ impl fmt::Debug for ProviderConfig {
             .field("name", &self.name)
             .field("adapter", &self.adapter)
             .field("base_url", &self.base_url)
+            .field("batch_urls", &self.batch_urls)
             .field("model", &self.model)
             .field("dimensions", &self.dimensions)
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))

@@ -786,6 +786,7 @@ mod tests {
             name: "Local".to_string(),
             adapter: ProviderAdapter::OpenAiCompatible,
             base_url: "http://localhost:11434/v1".to_string(),
+            batch_urls: Vec::new(),
             model: model.to_string(),
             dimensions: dims,
             api_key: None,

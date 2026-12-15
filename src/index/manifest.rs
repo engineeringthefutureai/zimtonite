@@ -243,6 +243,7 @@ mod tests {
             name: "Local".to_string(),
             adapter: ProviderAdapter::OpenAiCompatible,
             base_url: "http://localhost:11434/v1".to_string(),
+            batch_urls: Vec::new(),
             model: "embeddinggemma-2".to_string(),
             dimensions: 256,
             api_key: None,

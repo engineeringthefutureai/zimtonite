@@ -1928,6 +1928,7 @@ async fn providers_save<B: AdminBackend + LibraryBackend>(
         name: form.name.trim().to_string(),
         adapter,
         base_url: form.base_url.trim().to_string(),
+        batch_urls: Vec::new(),
         model: form.model.trim().to_string(),
         dimensions: form.dimensions,
         api_key,

@@ -129,6 +129,7 @@ mod tests {
             name: "Local Ollama".to_string(),
             adapter: ProviderAdapter::OpenAiCompatible,
             base_url: "http://aries-ai.lan:11435/v1".to_string(),
+            batch_urls: Vec::new(),
             model: "embeddinggemma-2:latest".to_string(),
             dimensions: 256,
             api_key: None,
@@ -222,6 +223,11 @@ mod tests {
 
         p.dimensions = 768;
         p.api_key = Some("secret-token-value".to_string());
+        p.batch_urls = vec![
+            " http://gpu1.lan:11435/v1 ".to_string(),
+            "http://gpu2.lan:11435/v1".to_string(),
+            "http://gpu1.lan:11435/v1".to_string(),
+        ];
         db.upsert_provider(&p).expect("update provider");
 
         let fetched = db
@@ -230,7 +236,28 @@ mod tests {
             .expect("exists");
         assert_eq!(fetched.dimensions, 768);
         assert_eq!(fetched.api_key.as_deref(), Some("secret-token-value"));
+        assert_eq!(
+            fetched.batch_urls,
+            vec![
+                "http://gpu1.lan:11435/v1".to_string(),
+                "http://gpu2.lan:11435/v1".to_string(),
+            ]
+        );
+        assert_eq!(
+            fetched.effective_batch_urls(),
+            vec![
+                "http://gpu1.lan:11435/v1".to_string(),
+                "http://gpu2.lan:11435/v1".to_string(),
+            ]
+        );
         assert!(!format!("{fetched:?}").contains("secret-token-value"));
+
+        let mut fallback = sample_provider("fallback-only");
+        fallback.batch_urls.clear();
+        assert_eq!(
+            fallback.effective_batch_urls(),
+            vec!["http://aries-ai.lan:11435/v1".to_string()]
+        );
 
         assert_eq!(db.list_providers().expect("list").len(), 1);
         assert!(db.delete_provider("local-gemma").expect("delete"));
