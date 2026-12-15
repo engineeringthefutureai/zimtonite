@@ -372,6 +372,7 @@ def main(argv: list[str] | None = None) -> int:
         total_tokens = 0
         total_secs = 0.0
         done: list[int] = []
+        outputs: dict[str, dict] = {}
         for idx in todo:
             shard = shards[idx]
             chunks_path = os.path.join(in_dir, shard["chunks_file"])
@@ -430,9 +431,7 @@ def main(argv: list[str] | None = None) -> int:
             with open(out_path + ".tmp", "wb") as fh:
                 fh.write(payload)
             os.replace(out_path + ".tmp", out_path)
-            write_json_atomic(
-                os.path.join(out_dir, f"vecs_{idx:04d}.json"),
-                {
+            sidecar = {
                     "index": idx,
                     "file": shard["vectors_file"],
                     "sha256": hashlib.sha256(payload).hexdigest(),
@@ -441,8 +440,10 @@ def main(argv: list[str] | None = None) -> int:
                     "tokens": tokens,
                     "split_prompts": splits,
                     "seconds": secs,
-                },
-            )
+            }
+            write_json_atomic(os.path.join(out_dir, f"vecs_{idx:04d}.json"), sidecar)
+            outputs[str(idx)] = sidecar
+            status.update(outputs=dict(outputs))
             os.remove(chunks_path)
             os.remove(ready_path)
 

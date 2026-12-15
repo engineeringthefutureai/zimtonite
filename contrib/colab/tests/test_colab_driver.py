@@ -140,6 +140,17 @@ class DriverTest(unittest.TestCase):
         done = zt_colab.done_shards(self.export, json.loads((self.export / zt_colab.MANIFEST).read_text()))
         self.assertLess(len(done), 4)
 
+    def test_worker_error_is_reported_with_log_and_vm_stopped(self):
+        manifest = make_export(self.export, shards=1)
+        manifest["shards"][0]["chunks_count"] = 99  # worker rejects the shard
+        (self.export / zt_colab.MANIFEST).write_text(json.dumps(manifest))
+        self.assertEqual(self.run_driver(), zt_colab.EXIT_INCOMPLETE, self.output)
+        self.assertIn("worker failed", self.output)
+        self.assertIn("manifest says 99", self.output)
+        self.assertTrue((self.export / "worker.log").exists())
+        self.assertEqual(self.calls()[-1][0], "stop")
+        self.assertNotIn("exec", [c[0] for c in self.calls()[-6:]], "polling avoids the kernel")
+
     def test_missing_parity_samples_refused_without_flag(self):
         make_export(self.export)
         with self.assertRaises(SystemExit):
@@ -162,6 +173,20 @@ class ProgressLineTest(unittest.TestCase):
         self.assertIn("100 tok/s", line)
         self.assertIn("~1.2 units", line)
         self.assertIn("ETA ~0 min", line)
+
+
+class LivenessTest(unittest.TestCase):
+    def test_stale_heartbeat_and_startup_grace(self):
+        live = zt_colab.Liveness(stale_secs=60, grace_secs=300)
+        t0 = live.started
+        self.assertFalse(live.dead(t0 + 200), "no status yet, within grace")
+        self.assertTrue(live.dead(t0 + 301), "never started")
+        live.observe({"updated_at": 1.0}, now=t0 + 10)
+        self.assertFalse(live.dead(t0 + 60))
+        live.observe({"updated_at": 1.0}, now=t0 + 65)  # unchanged beat
+        self.assertTrue(live.dead(t0 + 71))
+        live.observe({"updated_at": 2.0}, now=t0 + 72)
+        self.assertFalse(live.dead(t0 + 100))
 
 
 class AllocErrorTest(unittest.TestCase):

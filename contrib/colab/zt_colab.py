@@ -144,47 +144,37 @@ p = subprocess.Popen([sys.executable, ROOT + '/worker.py', '--root', ROOT, *args
 print('ZTJSON:' + json.dumps({'pid': p.pid}))
 """
 
-PROBE = """
-st = {}
-try:
-    with open(ROOT + '/status.json') as fh:
-        st = json.load(fh)
-except Exception as err:
-    st = {'state': 'missing', 'error': str(err)}
-alive = False
-if st.get('pid'):
-    try:
-        os.kill(int(st['pid']), 0)
-        alive = True
-    except OSError:
-        alive = False
-outs = {}
-for name in os.listdir(ROOT + '/out'):
-    if name.endswith('.json') and name.startswith('vecs_'):
-        try:
-            with open(ROOT + '/out/' + name) as fh:
-                side = json.load(fh)
-            outs[str(side['index'])] = side
-        except Exception:
-            pass
-tail = ''
-if st.get('state') in ('error', 'missing') or not alive:
-    try:
-        with open(ROOT + '/worker.log', 'rb') as fh:
-            tail = fh.read()[-3000:].decode('utf-8', 'replace')
-    except Exception:
-        pass
-st.pop('trace', None)
-print('ZTJSON:' + json.dumps({'status': st, 'alive': alive, 'outputs': outs, 'now': __import__('time').time(), 'log_tail': tail}))
-"""
-
-STOP_WORKER = """
-open(ROOT + '/STOP', 'w').close()
-print('ZTJSON:' + json.dumps({'ok': True}))
-"""
+# Polling goes through the Contents API (`colab download` of status.json, which
+# the worker rewrites at least every 20 s) instead of the kernel, so a busy or
+# wedged kernel cannot stall monitoring. The kernel is only used to create
+# directories and to launch the worker.
 
 
 # Local helpers -------------------------------------------------------------
+
+
+class Liveness:
+    """Tracks the worker heartbeat (``status.json`` ``updated_at``) in local time."""
+
+    def __init__(self, stale_secs: float, grace_secs: float):
+        self.stale_secs = stale_secs
+        self.started = time.time()
+        self.grace_secs = grace_secs
+        self.last_beat: float | None = None
+        self.last_change = time.time()
+
+    def observe(self, status: dict | None, now: float | None = None) -> None:
+        now = time.time() if now is None else now
+        beat = (status or {}).get("updated_at")
+        if beat is not None and beat != self.last_beat:
+            self.last_beat = beat
+            self.last_change = now
+
+    def dead(self, now: float | None = None) -> bool:
+        now = time.time() if now is None else now
+        if self.last_beat is None:
+            return now - self.started > self.grace_secs
+        return now - self.last_change > self.stale_secs
 
 
 def sha256_file(path: Path) -> str:
@@ -237,6 +227,43 @@ def write_state(export_dir: Path, state: dict) -> None:
     tmp = export_dir / f"{STATE}.tmp"
     tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
     os.replace(tmp, export_dir / STATE)
+
+
+def retry(fn, what: str, attempts: int = 3, delay: float = 10.0):
+    """Retries an idempotent remote operation on ColabError with linear backoff."""
+    for attempt in range(1, attempts + 1):
+        try:
+            return fn()
+        except ColabError as err:
+            if attempt == attempts:
+                raise
+            log(f"{what} failed ({err}); retry {attempt}/{attempts - 1} in {delay * attempt:.0f}s")
+            time.sleep(delay * attempt)
+    return None
+
+
+def read_remote_status(colab: "Colab", export_dir: Path) -> dict | None:
+    """Downloads the worker's status.json via the Contents API (not the kernel)."""
+    local = export_dir / ".remote_status.json"
+    try:
+        retry(lambda: colab.download(f"{REMOTE_ROOT}/status.json", local), "read worker status", delay=5.0)
+        with open(local, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (ColabError, OSError, ValueError) as err:
+        log(f"worker status unavailable: {err}")
+        return None
+
+
+def fetch_worker_log(colab: "Colab", export_dir: Path) -> None:
+    """Saves worker.log from the VM next to the export and prints its tail."""
+    local = export_dir / "worker.log"
+    try:
+        colab.download(f"{REMOTE_ROOT}/worker.log", local)
+    except ColabError as err:
+        log(f"could not fetch worker.log: {err}")
+        return
+    tail = local.read_text(encoding="utf-8", errors="replace")[-3000:]
+    log(f"worker.log saved to {local}; tail:\n{tail}")
 
 
 def hf_token_file(explicit: str | None) -> tuple[Path | None, bool]:
@@ -392,6 +419,7 @@ def cmd_run(args) -> int:
     started = time.time()
     token_tmp: Path | None = None
     token_is_temp = False
+    worker_launched = False
     try:
         # 1. Provision (wait for the shared GPU pool if needed).
         deadline = time.time() + args.wait_gpu_mins * 60
@@ -410,7 +438,7 @@ def cmd_run(args) -> int:
         log(f"session {session} up with {args.gpu} in {provisioned - started:.0f}s")
 
         # 2. Setup.
-        info = colab.exec_py(MKDIRS)
+        info = retry(lambda: colab.exec_py(MKDIRS), "prepare VM directories")
         log(f"VM free disk: {info.get('free_gb', 0):.0f} GB")
         if not args.skip_install:
             log("installing packages on VM ...")
@@ -438,8 +466,10 @@ def cmd_run(args) -> int:
             worker_args += ["--max-seq-len", str(args.max_seq_len)]
         if args.allow_no_parity:
             worker_args.append("--allow-no-parity")
+        worker_launched = True
         pid = colab.exec_py(f"WORKER_ARGS_JSON = {json.dumps(json.dumps(worker_args))}\n" + LAUNCH)["pid"]
         log(f"worker started (pid {pid}); pipelining {len(todo)} shards, {args.ahead} ahead")
+        liveness = Liveness(args.stale_secs, grace_secs=max(args.stale_secs, 300.0))
 
         # 3. Pipeline: upload ahead, poll, download, verify.
         uploaded: list[int] = []
@@ -456,7 +486,8 @@ def cmd_run(args) -> int:
                 idx = pending.pop(0)
                 src = export_dir / shards[idx]["chunks_file"]
                 t0 = time.time()
-                colab.upload(src, f"{REMOTE_ROOT}/in/{shards[idx]['chunks_file']}")
+                retry(lambda: colab.upload(src, f"{REMOTE_ROOT}/in/{shards[idx]['chunks_file']}"),
+                      f"upload shard {idx}")
                 with tempfile.NamedTemporaryFile("w", suffix=".ready", delete=False) as fh:
                     fh.write(sha256_file(src))
                 try:
@@ -468,9 +499,10 @@ def cmd_run(args) -> int:
                 uploaded.append(idx)
                 in_flight.append(idx)
 
-            res = colab.exec_py(PROBE)
-            st, alive = res["status"], res["alive"]
-            for key, side in sorted(res["outputs"].items(), key=lambda kv: int(kv[0])):
+            st = read_remote_status(colab, export_dir)
+            liveness.observe(st)
+            st = st or {"state": "starting"}
+            for key, side in sorted((st.get("outputs") or {}).items(), key=lambda kv: int(kv[0])):
                 idx = int(key)
                 if idx in fetched:
                     continue
@@ -478,7 +510,8 @@ def cmd_run(args) -> int:
                 final = export_dir / shard["vectors_file"]
                 part = export_dir / f"{shard['vectors_file']}.part"
                 t0 = time.time()
-                colab.download(f"{REMOTE_ROOT}/out/{shard['vectors_file']}", part)
+                retry(lambda: colab.download(f"{REMOTE_ROOT}/out/{shard['vectors_file']}", part),
+                      f"download shard {idx}")
                 got = sha256_file(part)
                 if got != side["sha256"] or int(side["count"]) != int(shard["chunks_count"]):
                     part.unlink(missing_ok=True)
@@ -498,9 +531,11 @@ def cmd_run(args) -> int:
                 write_state(export_dir, state)
                 log(f"parity gate: {st['parity']}")
             if state_name == "error":
-                raise ColabError(f"worker failed: {st.get('error')}\n{res.get('log_tail', '')}")
-            if not alive and state_name not in ("done", "stopped", "idle_exit"):
-                raise ColabError(f"worker process died (state={state_name})\n{res.get('log_tail', '')}")
+                raise ColabError(f"worker failed: {st.get('error')}")
+            if liveness.dead() and state_name not in ("done", "stopped", "idle_exit"):
+                raise ColabError(
+                    f"worker heartbeat stale for {args.stale_secs:.0f}s (state={state_name})"
+                )
             # Outputs are written before the worker changes state, so this probe
             # already fetched everything a finished worker produced.
             if all(i in fetched for i in todo) or state_name in ("done", "stopped", "idle_exit"):
@@ -517,7 +552,12 @@ def cmd_run(args) -> int:
                 spent = (now - provisioned) / 3600 * (rate or args.assume_rate)
             if spent >= args.max_units and not stop_requested:
                 log(f"compute-unit cap reached ({spent:.1f} >= {args.max_units}); finishing current shard")
-                colab.exec_py(STOP_WORKER)
+                with tempfile.NamedTemporaryFile("w", suffix=".stop", delete=False) as fh:
+                    pass
+                try:
+                    colab.upload(Path(fh.name), f"{REMOTE_ROOT}/STOP")
+                finally:
+                    os.unlink(fh.name)
                 stop_requested = True
             if spent >= args.max_units * 1.15:
                 log("hard budget cap exceeded; stopping now")
@@ -530,6 +570,8 @@ def cmd_run(args) -> int:
         log("interrupted")
     except ColabError as err:
         log(f"error: {err}")
+        if worker_launched:
+            fetch_worker_log(colab, export_dir)
     finally:
         for sig, handler in old_handlers.items():
             signal.signal(sig, handler)
@@ -582,6 +624,8 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--wait-gpu-mins", type=float, default=30.0)
     run.add_argument("--retry-secs", type=float, default=120.0)
     run.add_argument("--idle-exit-mins", type=float, default=15.0)
+    run.add_argument("--stale-secs", type=float, default=180.0,
+                     help="declare the worker dead after this long without a heartbeat")
     run.add_argument("--progress-secs", type=float, default=30.0, help="seconds between progress lines")
     run.add_argument("--assume-tps", type=int, default=80_000, help="tokens/s for estimates")
     run.add_argument("--assume-rate", type=float, default=10.0, help="units/hour when unknown")
