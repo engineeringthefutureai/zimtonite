@@ -123,6 +123,23 @@ pub struct IndexArgs {
     /// Maximum estimated tokens per Stage 3 embedding batch request (512-131072).
     #[arg(long, env = "ZIMTONITE_EMBED_MAX_BATCH_TOKENS", value_name = "N")]
     pub max_batch_tokens: Option<usize>,
+
+    /// Optional bearer API key override for Stage 3 batch embedding endpoints.
+    #[arg(
+        long = "batch-api-key",
+        env = "ZIMTONITE_EMBED_BATCH_API_KEY",
+        hide_env_values = true,
+        value_name = "KEY"
+    )]
+    pub batch_api_key: Option<String>,
+
+    /// Optional model ID override for Stage 3 batch embedding endpoints (e.g. 'google/embeddinggemma-2').
+    #[arg(
+        long = "batch-model",
+        env = "ZIMTONITE_EMBED_BATCH_MODEL",
+        value_name = "MODEL"
+    )]
+    pub batch_model: Option<String>,
 }
 
 /// Arguments for `zimtonite eval`.
@@ -468,6 +485,10 @@ admin_password_hash = "$argon2id$v=19$m=19456,t=2,p=1$abc$xyz"
             "256",
             "--max-batch-tokens",
             "32768",
+            "--batch-api-key",
+            "secret-batch-key",
+            "--batch-model",
+            "google/embeddinggemma-2",
         ])
         .expect("index cli parses");
         match cli.command {
@@ -485,6 +506,8 @@ admin_password_hash = "$argon2id$v=19$m=19456,t=2,p=1$abc$xyz"
                 assert_eq!(args.concurrency, Some(4));
                 assert_eq!(args.max_batch_size, Some(256));
                 assert_eq!(args.max_batch_tokens, Some(32768));
+                assert_eq!(args.batch_api_key.as_deref(), Some("secret-batch-key"));
+                assert_eq!(args.batch_model.as_deref(), Some("google/embeddinggemma-2"));
             }
             other => panic!("expected index subcommand, got {other:?}"),
         }

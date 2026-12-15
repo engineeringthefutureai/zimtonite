@@ -45,7 +45,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::broadcast;
 
-use crate::app::AppRuntime;
+use crate::app::{AppRuntime, BatchProviderOverrides};
 use crate::config::{Config, ExportArgs, ImportArgs, IndexArgs};
 use crate::error::Result;
 use crate::types::{JobProgressEvent, JobRecord, JobStage, JobStatus};
@@ -200,12 +200,18 @@ pub async fn run_index_job(config: &Config, args: &IndexArgs) -> Result<JobRecor
         args.provider.as_deref().unwrap_or("default")
     );
 
+    let overrides = BatchProviderOverrides {
+        batch_urls: args.batch_urls.clone(),
+        api_key: args.batch_api_key.clone(),
+        model: args.batch_model.clone(),
+    };
+
     let reporter = spawn_cli_progress_reporter(runtime.subscribe_all_job_events());
     let result = runtime
-        .run_index_headless_with_batch_urls(
+        .run_index_headless_with_overrides(
             &args.book,
             args.provider.as_deref(),
-            &args.batch_urls,
+            &overrides,
             options,
         )
         .await;

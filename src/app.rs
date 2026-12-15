@@ -330,10 +330,50 @@ impl ProviderStore for DbProviderStore {
     }
 }
 
-/// [`ProviderStore`] wrapper that transiently overrides `batch_urls` without modifying SQLite.
+/// Transient Stage 3 batch embedding overrides applied without mutating SQLite.
+///
+/// Custom `Debug` implementation redacts `api_key` so credentials never appear in logs.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct BatchProviderOverrides {
+    /// Transient Stage 3 batch endpoint URLs.
+    pub batch_urls: Vec<String>,
+    /// Transient bearer API key override for Stage 3 batch endpoints.
+    pub api_key: Option<String>,
+    /// Transient served model identifier override for Stage 3 batch endpoints.
+    pub model: Option<String>,
+}
+
+impl BatchProviderOverrides {
+    /// Returns `true` when no non-empty overrides are configured.
+    pub fn is_empty(&self) -> bool {
+        self.batch_urls.is_empty()
+            && self
+                .api_key
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+            && self
+                .model
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+    }
+}
+
+impl std::fmt::Debug for BatchProviderOverrides {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BatchProviderOverrides")
+            .field("batch_urls", &self.batch_urls)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("model", &self.model)
+            .finish()
+    }
+}
+
+/// [`ProviderStore`] wrapper that transiently overrides batch settings without modifying SQLite.
 struct BatchOverrideProviderStore {
     inner: Arc<dyn ProviderStore>,
-    batch_urls: Vec<String>,
+    overrides: BatchProviderOverrides,
 }
 
 impl ProviderStore for BatchOverrideProviderStore {
@@ -341,8 +381,26 @@ impl ProviderStore for BatchOverrideProviderStore {
         let Some(mut provider) = self.inner.get_provider(id)? else {
             return Ok(None);
         };
-        if !self.batch_urls.is_empty() {
-            provider.batch_urls = self.batch_urls.clone();
+        if !self.overrides.batch_urls.is_empty() {
+            provider.batch_urls = self.overrides.batch_urls.clone();
+        }
+        if let Some(key) = self
+            .overrides
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            provider.api_key = Some(key.to_string());
+        }
+        if let Some(model) = self
+            .overrides
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            provider.model = model.to_string();
         }
         Ok(Some(provider))
     }
@@ -731,6 +789,22 @@ impl AppRuntime {
         batch_url_overrides: &[String],
         options: JobRunnerOptions,
     ) -> Result<JobRecord> {
+        let overrides = BatchProviderOverrides {
+            batch_urls: batch_url_overrides.to_vec(),
+            ..Default::default()
+        };
+        self.run_index_headless_with_overrides(book_query, provider_override, &overrides, options)
+            .await
+    }
+
+    /// Runs a foreground/headless indexing job with optional transient Stage 3 batch overrides.
+    pub async fn run_index_headless_with_overrides(
+        &self,
+        book_query: &str,
+        provider_override: Option<&str>,
+        batch_overrides: &BatchProviderOverrides,
+        options: JobRunnerOptions,
+    ) -> Result<JobRecord> {
         self.rescan_zims_sync()?;
         let book = resolve_book_sync(&self.db, book_query)?
             .ok_or_else(|| ZimtoniteError::NotFound(format!("book '{book_query}'")))?;
@@ -742,7 +816,7 @@ impl AppRuntime {
 
         let archive = self.archives.get_or_open(&book).await?;
         let source: Arc<dyn ChunkSource> = Arc::new(ZimChunkSource::new(archive));
-        let runner = self.build_runner_with_batch_urls(options, batch_url_overrides);
+        let runner = self.build_runner_with_overrides(options, batch_overrides);
         self.relay_runner_events(&runner);
         let (control, token) = JobControl::new();
         let signal_handle = spawn_cli_pause_signal_handler(control);
@@ -1094,21 +1168,21 @@ impl AppRuntime {
     }
 
     fn build_runner(&self, options: JobRunnerOptions) -> JobRunner {
-        self.build_runner_with_batch_urls(options, &[])
+        self.build_runner_with_overrides(options, &BatchProviderOverrides::default())
     }
 
-    fn build_runner_with_batch_urls(
+    fn build_runner_with_overrides(
         &self,
         options: JobRunnerOptions,
-        batch_url_overrides: &[String],
+        batch_overrides: &BatchProviderOverrides,
     ) -> JobRunner {
         let base_store: Arc<dyn ProviderStore> = Arc::new(DbProviderStore::new(self.db.clone()));
-        let provider_store = if batch_url_overrides.is_empty() {
+        let provider_store = if batch_overrides.is_empty() {
             base_store
         } else {
             Arc::new(BatchOverrideProviderStore {
                 inner: base_store,
-                batch_urls: batch_url_overrides.to_vec(),
+                overrides: batch_overrides.clone(),
             })
         };
 
@@ -3210,9 +3284,18 @@ mod tests {
         assert_eq!(saved.base_url, "http://online:11434/v1");
         assert_eq!(saved.batch_urls, urls);
 
+        let overrides = BatchProviderOverrides {
+            batch_urls: vec!["http://transient:11434/v1".to_string()],
+            api_key: Some("secret-transient-key".to_string()),
+            model: Some("google/embeddinggemma-2".to_string()),
+        };
+        let dbg_overrides = format!("{overrides:?}");
+        assert!(!dbg_overrides.contains("secret-transient-key"));
+        assert!(dbg_overrides.contains("[REDACTED]"));
+
         let override_store = BatchOverrideProviderStore {
             inner: Arc::new(db_store.clone()),
-            batch_urls: vec!["http://transient:11434/v1".to_string()],
+            overrides,
         };
         let overridden = override_store
             .get_provider("default-openai")
@@ -3223,6 +3306,8 @@ mod tests {
             overridden.batch_urls,
             vec!["http://transient:11434/v1".to_string()]
         );
+        assert_eq!(overridden.api_key.as_deref(), Some("secret-transient-key"));
+        assert_eq!(overridden.model, "google/embeddinggemma-2");
 
         // SQLite row was not mutated by the transient override.
         let reloaded = db_store
@@ -3230,6 +3315,8 @@ mod tests {
             .expect("get")
             .expect("provider");
         assert_eq!(reloaded.batch_urls, urls);
+        assert_eq!(reloaded.api_key, None);
+        assert_eq!(reloaded.model, "embeddinggemma-2:latest");
     }
 
     #[tokio::test]
