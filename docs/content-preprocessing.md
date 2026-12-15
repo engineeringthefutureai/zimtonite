@@ -56,3 +56,17 @@ During DOM traversal, `should_skip_element` and `is_layout_or_nav_table` strip n
 - Every extracted chunk is identified by a [`ChunkPointer`](../src/types.rs) (`chunk_id`, `book_id`, `entry_idx`, `section_ord`, `para_start`, `para_end`, `kind`, `tokens`, `text_hash`) computed deterministically under `CURRENT_CHUNKER_VERSION`.
 - Any change to DOM filtering, section splitting, or flattening rules requires bumping `CURRENT_CHUNKER_VERSION` and verifying golden re-extraction determinism tests.
 - **Pointer-only persistence:** Tantivy, `usearch`, and SQLite never persist chunk or article text (`spool/` is deleted in Stage 5). At query time, `ZimChunkReextractor` may keep a small volatile in-memory LRU cache (`128` entries keyed by `(book_uuid, entry_idx)`) of parsed `ParsedSection` structures and always verifies `text_hash` on re-extraction.
+
+## 5. Read-Time Simplified-Markdown Sanitizer for MCP
+
+To keep ZIM retrieval lean and readable for LLMs without modifying indexed chunks or bumping `CURRENT_CHUNKER_VERSION`, [`src/chunker/markdown.rs`](../src/chunker/markdown.rs) layers a read-time simplified-Markdown sanitizer directly onto the shared DOM predicates from [`src/chunker/html.rs`](../src/chunker/html.rs):
+
+- **Shared noise stripping:** Reuses `find_content_root`, `should_skip_element`, `is_infobox_table`, `is_layout_or_nav_table`, `is_dropped_section_title`, and `extract_infobox_section` so navigation bars, footers, TOCs, hatnotes, citation markers, hidden elements, and trailing boilerplate sections remain omitted.
+- **Lossy simplified Markdown:**
+  - **Links & styling churn:** Drops inline `<a>` target URLs (retaining visible link text) and inline `<b>`/`<i>` markup.
+  - **Code & math:** `<pre>` blocks preserve newlines and indentation inside fenced code blocks (extracting language hints from `.mw-highlight-lang-*`, `.language-*`, or `.lang-*` classes and scaling backtick fences when nested backticks appear); inline `<code>`/`<kbd>`/`<samp>` use backtick spans; `<math>` elements prefer TeX `<annotation encoding="...tex...">` (`$...$` inline or `$$...$$` for `display="block"`), falling back to MathML text otherwise.
+  - **Structure & tables:** Nested `<ul>`/`<ol>` preserve indentation up to 4 levels; `<blockquote>` prefixes lines with `> `; `<dl>` formats as `- **Term**: definition`; `table.infobox` formats as `**Header**` and `- **Key**: Value`; data tables render as GFM pipe tables (`| col | ... |` with escaped `\|`) up to `MAX_MARKDOWN_TABLE_ROWS` (`100`) rows in full-article reads.
+- **Token-aware truncation:** `truncate_markdown_to_tokens` preserves newlines and automatically closes open code fences if truncated mid-block.
+- **MCP surface:**
+  - `read` accepts `format: "markdown" | "plain"` (default `"markdown"`). Chunk-aligned Markdown (`sanitize_sections_for_chunks`) preserves exact `section_ord` and `para_start..para_end` bounds against existing `ChunkPointer` coordinates.
+  - `read_article` sanitizes a full ZIM HTML article (`# Title`, `##`/`###` headings, table of contents `sections`, or an optional single `section` plus nested subsections) without merging short sections or restricting data tables to 20 rows.

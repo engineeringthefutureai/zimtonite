@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::embed::{CostBreakdown, ProviderTestResult};
 use crate::error::{Result, ZimtoniteError};
 use crate::index::{BundleParts, ImportBundleReport, JobCheckpoint};
-use crate::mcp::{McpBackend, McpReadResult};
+use crate::mcp::{McpArticleResult, McpBackend, McpReadFormat, McpReadResult};
 use crate::types::{
     BookRecord, ExtractedChunk, JobMode, JobProgressEvent, JobRecord, ProviderConfig, SearchHit,
     SearchMode, SearchQuery, SearchResponse,
@@ -730,7 +730,18 @@ impl McpBackend for StubBackend {
         _chunk_id: u64,
         _max_tokens: usize,
         _neighbors: u8,
+        _format: McpReadFormat,
     ) -> Result<Option<McpReadResult>> {
+        Ok(None)
+    }
+
+    async fn read_article(
+        &self,
+        _book_slug: &str,
+        _path: &str,
+        _section: Option<&str>,
+        _max_tokens: usize,
+    ) -> Result<Option<McpArticleResult>> {
         Ok(None)
     }
 

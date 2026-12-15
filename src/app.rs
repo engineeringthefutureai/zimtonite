@@ -16,8 +16,10 @@ use uuid::Uuid;
 
 use crate::chunker::{
     book_salt_from_zim_uuid, chunk_article, chunk_article_for_zim, estimate_tokens,
+    extract_meta_refresh_target,
     html::{parse_and_merge_sections, ParsedSection},
-    is_non_article_namespace, reextract_from_sections,
+    is_non_article_namespace, reextract_from_sections, sanitize_article_markdown,
+    sanitize_sections_for_chunks, truncate_markdown_to_tokens,
 };
 use crate::config::Config;
 use crate::db::{Database, McpTokenRecord as DbMcpTokenRecord, NewBook};
@@ -39,7 +41,9 @@ use crate::index::{
     JobControl, JobRunner, JobRunnerOptions, JobStore, ProviderStore, SourceArticleMeta,
     TantivyBookIndex, VectorBookIndex, ZimDirWatcher, ZimWatchEvent,
 };
-use crate::mcp::{McpBackend, McpReadResult};
+use crate::mcp::{
+    McpArticleResult, McpBackend, McpReadFormat, McpReadResult, MAX_ARTICLE_MAX_TOKENS,
+};
 use crate::search::{
     ChunkReextractor, HybridSearchEngine, ReextractedPassage, SearchBookHandle, SearchCatalog,
     SearchEngineConfig, SearchService,
@@ -2210,6 +2214,7 @@ impl McpBackend for AppRuntime {
         chunk_id: u64,
         max_tokens: usize,
         neighbors: u8,
+        format: McpReadFormat,
     ) -> Result<Option<McpReadResult>> {
         let candidates = match book_slug {
             Some(slug) => match resolve_book_sync(&self.db, slug)? {
@@ -2262,12 +2267,21 @@ impl McpBackend for AppRuntime {
                 };
 
                 let target = &chunks[pos];
-                let (text, tokens, truncated) = assemble_read_window(
-                    &chunks,
-                    pos,
-                    neighbors.min(2) as usize,
-                    max_tokens.max(1),
-                );
+                let effective_budget = max_tokens.max(1);
+                let effective_neighbors = neighbors.min(2) as usize;
+                let (text, tokens, truncated) = match format {
+                    McpReadFormat::Markdown => assemble_markdown_read_window(
+                        &title,
+                        &html,
+                        &chunks,
+                        pos,
+                        effective_neighbors,
+                        effective_budget,
+                    ),
+                    McpReadFormat::Plain => {
+                        assemble_read_window(&chunks, pos, effective_neighbors, effective_budget)
+                    }
+                };
                 let url = build_content_url(
                     &book_clone.slug,
                     &entry.full_url(),
@@ -2282,6 +2296,7 @@ impl McpBackend for AppRuntime {
                     section: target.section_title.clone(),
                     breadcrumb: target.breadcrumbs.clone(),
                     url,
+                    format,
                     text,
                     tokens,
                     truncated,
@@ -2296,6 +2311,77 @@ impl McpBackend for AppRuntime {
         }
 
         Ok(None)
+    }
+
+    async fn read_article(
+        &self,
+        book_slug: &str,
+        path: &str,
+        section: Option<&str>,
+        max_tokens: usize,
+    ) -> Result<Option<McpArticleResult>> {
+        let Some(book) = resolve_book_sync(&self.db, book_slug)? else {
+            return Ok(None);
+        };
+        let archive = self.archives.get_or_open(&book).await?;
+        let book_clone = book.clone();
+        let path_owned = path.to_string();
+        let section_owned = section.map(str::to_string);
+        let budget = max_tokens.clamp(1, MAX_ARTICLE_MAX_TOKENS);
+
+        tokio::task::spawn_blocking(move || -> Result<Option<McpArticleResult>> {
+            let Some(entry) =
+                resolve_article_entry_for_mcp(&archive, &book_clone.slug, &path_owned)?
+            else {
+                return Ok(None);
+            };
+            let mime_base = entry.mime_type.split(';').next().unwrap_or("").trim();
+            if !mime_base.eq_ignore_ascii_case("text/html") {
+                return Ok(None);
+            }
+
+            let title = if !entry.title.trim().is_empty() {
+                entry.title.clone()
+            } else {
+                entry.url.replace('_', " ")
+            };
+            let html = String::from_utf8_lossy(&entry.data);
+            let article = sanitize_article_markdown(&title, &html);
+            let sections = article.section_titles();
+
+            let (matched_section, anchor, rendered) = if let Some(query) = section_owned
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let Some((matched, md)) = article.render_section(query) else {
+                    return Err(ZimtoniteError::Validation(format!(
+                        "section '{query}' not found in '{title}'; available sections: {}",
+                        sections.join(", ")
+                    )));
+                };
+                (Some(matched.title.clone()), matched.anchor.clone(), md)
+            } else {
+                (None, None, article.render_markdown())
+            };
+
+            let (text, tokens, truncated) = truncate_markdown_to_tokens(&rendered, budget);
+            let url = build_content_url(&book_clone.slug, &entry.full_url(), anchor.as_deref());
+
+            Ok(Some(McpArticleResult {
+                book_slug: book_clone.slug,
+                snapshot_date: book_clone.snapshot_date,
+                title,
+                url,
+                section: matched_section,
+                sections,
+                text,
+                tokens,
+                truncated,
+            }))
+        })
+        .await
+        .map_err(|err| ZimtoniteError::Internal(format!("read_article task failed: {err}")))?
     }
 
     async fn list_sources(&self) -> Result<Vec<BookRecord>> {
@@ -2334,20 +2420,19 @@ impl EvalBackend for AppRuntime {
     }
 }
 
-fn assemble_read_window(
+fn select_read_window_indices(
     chunks: &[ExtractedChunk],
     target_pos: usize,
     neighbors: usize,
     max_tokens: usize,
-) -> (String, usize, bool) {
+) -> (Vec<usize>, bool, bool) {
     let target = &chunks[target_pos];
     let target_section = target.pointer.section_ord;
     let mut selected_indices = vec![target_pos];
     let mut current_tokens = usize::from(estimate_tokens(&target.text));
 
     if current_tokens > max_tokens {
-        let (truncated_text, tok) = truncate_to_tokens(&target.text, max_tokens);
-        return (truncated_text, tok, true);
+        return (selected_indices, true, true);
     }
 
     let mut truncated = false;
@@ -2376,6 +2461,22 @@ fn assemble_read_window(
     }
 
     selected_indices.sort_unstable();
+    (selected_indices, false, truncated)
+}
+
+fn assemble_read_window(
+    chunks: &[ExtractedChunk],
+    target_pos: usize,
+    neighbors: usize,
+    max_tokens: usize,
+) -> (String, usize, bool) {
+    let (selected_indices, single_overflow, truncated) =
+        select_read_window_indices(chunks, target_pos, neighbors, max_tokens);
+    if single_overflow {
+        let (truncated_text, tok) = truncate_to_tokens(&chunks[target_pos].text, max_tokens);
+        return (truncated_text, tok, true);
+    }
+
     let combined = selected_indices
         .into_iter()
         .map(|i| chunks[i].text.as_str())
@@ -2387,6 +2488,167 @@ fn assemble_read_window(
         return (truncated_text, tok, true);
     }
     (combined, tokens, truncated)
+}
+
+fn assemble_markdown_read_window(
+    title: &str,
+    html: &str,
+    chunks: &[ExtractedChunk],
+    target_pos: usize,
+    neighbors: usize,
+    max_tokens: usize,
+) -> (String, usize, bool) {
+    let target = &chunks[target_pos];
+    let (selected_indices, _, neighbor_truncated) =
+        select_read_window_indices(chunks, target_pos, neighbors, max_tokens);
+
+    let min_para_start = selected_indices
+        .iter()
+        .map(|&i| usize::from(chunks[i].pointer.para_start))
+        .min()
+        .unwrap_or(usize::from(target.pointer.para_start));
+    let max_para_end = selected_indices
+        .iter()
+        .map(|&i| usize::from(chunks[i].pointer.para_end))
+        .max()
+        .unwrap_or(usize::from(target.pointer.para_end));
+
+    let md_sections = sanitize_sections_for_chunks(title, html);
+    if let Some(md_sec) = md_sections.get(usize::from(target.pointer.section_ord)) {
+        if md_sec.kind == target.pointer.kind
+            && min_para_start < max_para_end
+            && max_para_end <= md_sec.md_paragraphs.len()
+        {
+            let sep = match md_sec.kind {
+                ChunkKind::Infobox | ChunkKind::Table => "\n",
+                ChunkKind::Lead | ChunkKind::Section => "\n\n",
+            };
+            let joined = md_sec.md_paragraphs[min_para_start..max_para_end].join(sep);
+            let (text, tokens, md_truncated) = truncate_markdown_to_tokens(&joined, max_tokens);
+            return (text, tokens, neighbor_truncated || md_truncated);
+        }
+    }
+
+    assemble_read_window(chunks, target_pos, neighbors, max_tokens)
+}
+
+fn lookup_zim_entry_by_path(
+    archive: &ZimArchive,
+    book_slug: &str,
+    raw_path: &str,
+) -> Result<Option<crate::zim::ZimEntry>> {
+    let no_frag = raw_path.split('#').next().unwrap_or(raw_path);
+    let no_query = no_frag.split('?').next().unwrap_or(no_frag).trim();
+    let trimmed = no_query.trim_start_matches('/');
+    let stripped = if let Some(rest) = trimmed.strip_prefix("content/") {
+        let prefix = format!("{book_slug}/");
+        rest.strip_prefix(&prefix).unwrap_or(rest)
+    } else {
+        trimmed
+    };
+    let clean = stripped.trim_start_matches('/');
+    if clean.is_empty() {
+        return Ok(None);
+    }
+
+    if let Some(entry) = archive.get_entry_by_url(clean)? {
+        return Ok(Some(entry));
+    }
+    let underscored = clean.replace(' ', "_");
+    if underscored != clean {
+        if let Some(entry) = archive.get_entry_by_url(&underscored)? {
+            return Ok(Some(entry));
+        }
+    }
+    if clean.contains('%') {
+        if let Ok(decoded) = urlencoding::decode(clean) {
+            let dec_underscored = decoded.replace(' ', "_");
+            if dec_underscored != clean && dec_underscored != underscored {
+                if let Some(entry) = archive.get_entry_by_url(&dec_underscored)? {
+                    return Ok(Some(entry));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn resolve_article_entry_for_mcp(
+    archive: &ZimArchive,
+    book_slug: &str,
+    raw_path: &str,
+) -> Result<Option<crate::zim::ZimEntry>> {
+    let Some(mut entry) = lookup_zim_entry_by_path(archive, book_slug, raw_path)? else {
+        return Ok(None);
+    };
+
+    for _ in 0..4 {
+        if entry.is_redirect() {
+            let Some(target) = archive.resolve_redirect(entry.entry_idx)? else {
+                return Ok(None);
+            };
+            entry = target;
+            continue;
+        }
+        let mime_base = entry.mime_type.split(';').next().unwrap_or("").trim();
+        if !mime_base.eq_ignore_ascii_case("text/html") {
+            break;
+        }
+        let html = String::from_utf8_lossy(&entry.data);
+        let Some(target_url) = extract_meta_refresh_target(&html) else {
+            break;
+        };
+        if target_url.is_empty() {
+            break;
+        }
+        let normalized_target = normalize_meta_refresh_path(&entry, &target_url);
+        let Some(next) = lookup_zim_entry_by_path(archive, book_slug, &normalized_target)? else {
+            break;
+        };
+        if next.entry_idx == entry.entry_idx {
+            break;
+        }
+        entry = next;
+    }
+
+    Ok(Some(entry))
+}
+
+fn normalize_meta_refresh_path(base: &crate::zim::ZimEntry, target: &str) -> String {
+    let trimmed = target.trim().trim_start_matches('/');
+    let mut parts: Vec<&str> = Vec::new();
+    let ns_prefix = format!("{}/", base.namespace as char);
+
+    let seed = if let Some(idx) = base.url.rfind('/') {
+        &base.url[..idx]
+    } else {
+        ""
+    };
+    let has_explicit_ns = trimmed.as_bytes().get(1) == Some(&b'/');
+    if !has_explicit_ns && !seed.is_empty() {
+        for seg in seed.split('/') {
+            if !seg.is_empty() {
+                parts.push(seg);
+            }
+        }
+    }
+
+    for seg in trimmed.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+
+    let joined = parts.join("/");
+    if joined.as_bytes().get(1) == Some(&b'/') {
+        joined
+    } else {
+        format!("{ns_prefix}{joined}")
+    }
 }
 
 fn truncate_to_tokens(text: &str, max_tokens: usize) -> (String, usize) {
@@ -3231,12 +3493,65 @@ mod tests {
         let reextract_ms = app.measure_reextract_ms(first).await.expect("measure");
         assert!(reextract_ms >= 0.0);
 
-        let read = McpBackend::read_chunk(app.as_ref(), Some(&slug), first.chunk_id, 1200, 1)
-            .await
-            .expect("read_chunk")
-            .expect("chunk found");
+        let read = McpBackend::read_chunk(
+            app.as_ref(),
+            Some(&slug),
+            first.chunk_id,
+            1200,
+            1,
+            McpReadFormat::Markdown,
+        )
+        .await
+        .expect("read_chunk markdown")
+        .expect("chunk found");
         assert!(!read.text.is_empty());
+        assert_eq!(read.format, McpReadFormat::Markdown);
         assert!(read.url.starts_with("/content/mini/"));
+
+        let read_plain = McpBackend::read_chunk(
+            app.as_ref(),
+            Some(&slug),
+            first.chunk_id,
+            1200,
+            1,
+            McpReadFormat::Plain,
+        )
+        .await
+        .expect("read_chunk plain")
+        .expect("chunk found");
+        assert!(!read_plain.text.is_empty());
+        assert_eq!(read_plain.format, McpReadFormat::Plain);
+
+        let full_article = McpBackend::read_article(app.as_ref(), &slug, &read.url, None, 3000)
+            .await
+            .expect("read_article full")
+            .expect("article found");
+        assert_eq!(full_article.title, "Airship");
+        assert!(full_article.text.starts_with("# Airship"));
+        assert!(!full_article.sections.is_empty());
+
+        let sec_name = full_article
+            .sections
+            .iter()
+            .find(|s| *s != "Introduction" && !s.starts_with("Infobox"))
+            .cloned()
+            .unwrap_or_else(|| "Introduction".to_string());
+        let sec_article =
+            McpBackend::read_article(app.as_ref(), &slug, &read.url, Some(&sec_name), 3000)
+                .await
+                .expect("read_article section")
+                .expect("section found");
+        assert_eq!(sec_article.section.as_deref(), Some(sec_name.as_str()));
+
+        let missing_sec = McpBackend::read_article(
+            app.as_ref(),
+            &slug,
+            &read.url,
+            Some("NonexistentSectionXYZ"),
+            3000,
+        )
+        .await;
+        assert!(missing_sec.is_err());
 
         let dbg = app
             .debug_search("Airship", Some(&slug), 3)
@@ -3321,10 +3636,17 @@ mod tests {
         let reextract_ms = app.measure_reextract_ms(first).await.expect("measure");
         assert!(reextract_ms >= 0.0);
 
-        let read = McpBackend::read_chunk(app.as_ref(), Some(&slug), first.chunk_id, 1200, 1)
-            .await
-            .expect("read_chunk")
-            .expect("chunk found");
+        let read = McpBackend::read_chunk(
+            app.as_ref(),
+            Some(&slug),
+            first.chunk_id,
+            1200,
+            1,
+            McpReadFormat::Markdown,
+        )
+        .await
+        .expect("read_chunk")
+        .expect("chunk found");
         assert!(!read.text.is_empty());
         assert!(read.url.starts_with("/content/wiki100/"));
 

@@ -1,6 +1,7 @@
 //! Deterministic HTML section chunker and pointer re-extraction.
 
 pub mod html;
+pub mod markdown;
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -13,6 +14,10 @@ use crate::zim::{DirEntryLocation, ZimArchive};
 pub use html::{
     estimate_tokens, extract_meta_refresh_target, is_disambiguation_page, is_non_article_namespace,
     is_redirect_stub, MAX_CHUNK_TOKENS, MAX_TABLE_ROWS, MIN_SECTION_TOKENS,
+};
+pub use markdown::{
+    sanitize_article_markdown, sanitize_sections_for_chunks, truncate_markdown_to_tokens,
+    ChunkMarkdownSection, SanitizedArticle, SanitizedSection, MAX_MARKDOWN_TABLE_ROWS,
 };
 
 /// Computes the deterministic 64-bit XXH64 hash of normalized chunk text.

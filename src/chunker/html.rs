@@ -115,7 +115,10 @@ pub fn estimate_tokens(text: &str) -> u16 {
     word_est.max(char_est).min(usize::from(u16::MAX)) as u16
 }
 
-fn cached_selector<'a>(slot: &'a OnceLock<Selector>, pattern: &str) -> Option<&'a Selector> {
+pub(crate) fn cached_selector<'a>(
+    slot: &'a OnceLock<Selector>,
+    pattern: &str,
+) -> Option<&'a Selector> {
     if let Some(sel) = slot.get() {
         return Some(sel);
     }
@@ -124,7 +127,7 @@ fn cached_selector<'a>(slot: &'a OnceLock<Selector>, pattern: &str) -> Option<&'
     slot.get()
 }
 
-fn contains_ascii_case(haystack: &str, needle: &[u8]) -> bool {
+pub(crate) fn contains_ascii_case(haystack: &str, needle: &[u8]) -> bool {
     if needle.is_empty() {
         return true;
     }
@@ -148,7 +151,7 @@ pub fn extract_meta_refresh_target(html: &str) -> Option<String> {
     extract_meta_refresh_target_doc(&doc)
 }
 
-fn extract_meta_refresh_target_doc(doc: &Html) -> Option<String> {
+pub(crate) fn extract_meta_refresh_target_doc(doc: &Html) -> Option<String> {
     static META_SEL: OnceLock<Selector> = OnceLock::new();
     let sel = cached_selector(&META_SEL, "meta[http-equiv]")?;
     for el in doc.select(sel) {
@@ -247,7 +250,7 @@ pub fn parse_and_merge_sections(title: &str, html: &str) -> Vec<ParsedSection> {
     walker.finish()
 }
 
-fn find_content_root(doc: &Html) -> Option<ElementRef<'_>> {
+pub(crate) fn find_content_root(doc: &Html) -> Option<ElementRef<'_>> {
     static ROOT_SELS: OnceLock<Vec<Selector>> = OnceLock::new();
     let sels = ROOT_SELS.get_or_init(|| {
         [
@@ -482,12 +485,12 @@ fn merge_short_sections(sections: Vec<ParsedSection>) -> Vec<ParsedSection> {
     out
 }
 
-fn is_dropped_section_title(title: &str) -> bool {
+pub(crate) fn is_dropped_section_title(title: &str) -> bool {
     let lower = title.trim().to_ascii_lowercase();
     DROPPED_SECTION_TITLES.iter().any(|&d| lower == d)
 }
 
-fn extract_heading_anchor(el: ElementRef<'_>, heading_text: &str) -> Option<String> {
+pub(crate) fn extract_heading_anchor(el: ElementRef<'_>, heading_text: &str) -> Option<String> {
     static ANCHOR_SEL: OnceLock<Selector> = OnceLock::new();
     if let Some(id) = el.value().attr("id") {
         let trimmed = id.trim();
@@ -554,7 +557,7 @@ fn is_hidden_inline(el: ElementRef<'_>) -> bool {
     false
 }
 
-fn should_skip_element(el: ElementRef<'_>) -> bool {
+pub(crate) fn should_skip_element(el: ElementRef<'_>) -> bool {
     let tag = el.value().name();
     if matches!(
         tag,
@@ -734,7 +737,7 @@ fn should_skip_element(el: ElementRef<'_>) -> bool {
     false
 }
 
-fn is_infobox_table(el: ElementRef<'_>) -> bool {
+pub(crate) fn is_infobox_table(el: ElementRef<'_>) -> bool {
     has_any_class(el, &["infobox", "infobox_v3"])
         && !has_any_class(
             el,
@@ -748,7 +751,7 @@ fn is_infobox_table(el: ElementRef<'_>) -> bool {
         )
 }
 
-fn is_layout_or_nav_table(el: ElementRef<'_>) -> bool {
+pub(crate) fn is_layout_or_nav_table(el: ElementRef<'_>) -> bool {
     if matches!(
         el.value().attr("role"),
         Some("presentation" | "navigation" | "figure")
@@ -786,7 +789,10 @@ fn is_layout_or_nav_table(el: ElementRef<'_>) -> bool {
     )
 }
 
-fn extract_infobox_section(article_title: &str, table: ElementRef<'_>) -> Option<ParsedSection> {
+pub(crate) fn extract_infobox_section(
+    article_title: &str,
+    table: ElementRef<'_>,
+) -> Option<ParsedSection> {
     static CAP_SEL: OnceLock<Selector> = OnceLock::new();
     static TR_SEL: OnceLock<Selector> = OnceLock::new();
 
@@ -954,7 +960,7 @@ fn extract_data_table_section(
     })
 }
 
-fn nearest_ancestor_table(el: ElementRef<'_>) -> Option<ElementRef<'_>> {
+pub(crate) fn nearest_ancestor_table(el: ElementRef<'_>) -> Option<ElementRef<'_>> {
     let mut cur = el.parent();
     while let Some(node) = cur {
         if let Some(parent_el) = ElementRef::wrap(node) {
@@ -997,13 +1003,13 @@ fn extract_dl_text(el: ElementRef<'_>) -> String {
     parts.join("\n")
 }
 
-fn clean_element_text(el: ElementRef<'_>) -> String {
+pub(crate) fn clean_element_text(el: ElementRef<'_>) -> String {
     let mut buf = String::new();
     collect_text_recursive(el, &mut buf, " ");
     normalize_whitespace(&buf)
 }
 
-fn clean_cell_text(el: ElementRef<'_>) -> String {
+pub(crate) fn clean_cell_text(el: ElementRef<'_>) -> String {
     let mut buf = String::new();
     collect_text_recursive(el, &mut buf, ", ");
     normalize_whitespace(&buf)
@@ -1042,7 +1048,7 @@ fn collect_text_recursive(el: ElementRef<'_>, out: &mut String, br_sep: &str) {
     }
 }
 
-fn normalize_whitespace(raw: &str) -> String {
+pub(crate) fn normalize_whitespace(raw: &str) -> String {
     let cleaned = raw.replace(['\u{feff}', '\u{200b}'], "");
     let mut out = String::with_capacity(cleaned.len());
     for word in cleaned.split_whitespace() {
