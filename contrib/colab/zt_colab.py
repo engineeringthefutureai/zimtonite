@@ -1,0 +1,579 @@
+#!/usr/bin/env python3
+"""Run zimtonite external embedding on a Google Colab GPU with one command.
+
+Drives the official ``colab`` CLI (``uv tool install google-colab-cli``):
+provisions a GPU runtime, uploads prompt shards exported by
+``zimtonite index BOOK --external-embed``, runs ``worker.py`` detached on the
+VM, downloads and verifies vector shards, and always stops the runtime.
+No SSH, tunnels, notebooks or Google Drive are involved.
+
+Rerunning the same command resumes: verified vector shards are skipped.
+
+    zt_colab.py run spool/<job_id>.colab --gpu G4 --max-units 120
+    zt_colab.py run --book wikipedia_en_all_maxi_2026-08      # finds the export
+    zt_colab.py status spool/<job_id>.colab                     # local progress
+    zt_colab.py cleanup spool/<job_id>.colab                    # stop a leftover VM
+
+Standard library only (Python 3.9+).
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import hashlib
+import json
+import os
+import re
+import secrets
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+WORKER = HERE / "worker.py"
+MANIFEST = "spool_manifest.json"
+STATE = "colab_state.json"
+REMOTE_ROOT = "/content/zt"
+JSON_TAG = "ZTJSON:"
+EXIT_INCOMPLETE = 3
+
+# Remote paths are rooted at $ZT_CONTENT_ROOT (default /content) inside code
+# executed on the VM, so the fake CLI used in tests can remap them.
+REMOTE_PRELUDE = (
+    "import os, json, sys, subprocess\n"
+    "ROOT = os.environ.get('ZT_CONTENT_ROOT', '/content') + '/zt'\n"
+)
+
+
+def log(msg: str) -> None:
+    print(f"[zt-colab {time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+class ColabError(RuntimeError):
+    pass
+
+
+class Colab:
+    """Thin wrapper around the ``colab`` CLI for one named session."""
+
+    def __init__(self, exe: list[str], session: str, verbose: bool = False):
+        self.exe = exe
+        self.session = session
+        self.verbose = verbose
+
+    def run(self, args: list[str], timeout: float = 900, check: bool = True) -> subprocess.CompletedProcess:
+        cmd = self.exe + args
+        if self.verbose:
+            log("$ " + " ".join(shlex.quote(c) for c in cmd))
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired as err:
+            raise ColabError(f"`colab {args[0]}` timed out after {timeout:.0f}s") from err
+        if check and proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()[-1500:]
+            raise ColabError(f"`colab {' '.join(args[:1])}` failed ({proc.returncode}): {detail}")
+        return proc
+
+    def s(self) -> list[str]:
+        return ["-s", self.session]
+
+    def new(self, gpu: str) -> subprocess.CompletedProcess:
+        return self.run(["new", *self.s(), "--gpu", gpu], timeout=600, check=False)
+
+    def stop(self) -> None:
+        self.run(["stop", *self.s()], timeout=180, check=False)
+
+    def install(self, packages: list[str]) -> None:
+        self.run(["install", *self.s(), *packages], timeout=1800)
+
+    def upload(self, local: Path, remote: str) -> None:
+        self.run(["upload", *self.s(), str(local), remote], timeout=3600)
+
+    def download(self, remote: str, local: Path) -> None:
+        self.run(["download", *self.s(), remote, str(local)], timeout=3600)
+
+    def rm(self, remote: str) -> None:
+        self.run(["rm", *self.s(), remote], timeout=300, check=False)
+
+    def exec_py(self, code: str, timeout: float = 300) -> dict:
+        """Runs Python on the VM kernel and returns its tagged JSON output."""
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as fh:
+            fh.write(REMOTE_PRELUDE + code)
+            path = fh.name
+        try:
+            proc = self.run(["exec", *self.s(), "-f", path, "--timeout", "120"], timeout=timeout)
+        finally:
+            os.unlink(path)
+        for line in reversed(proc.stdout.splitlines()):
+            if line.startswith(JSON_TAG):
+                return json.loads(line[len(JSON_TAG):])
+        raise ColabError(f"no result from remote exec: {proc.stdout[-500:]} {proc.stderr[-500:]}")
+
+    def usage(self) -> tuple[float | None, float | None]:
+        proc = self.run(["usage"], timeout=120, check=False)
+        text = proc.stdout + proc.stderr
+        bal = re.search(r"balance:\s*([0-9.]+)", text, re.I)
+        rate = re.search(r"rate:\s*([0-9.]+)", text, re.I)
+        return (float(bal.group(1)) if bal else None, float(rate.group(1)) if rate else None)
+
+
+# Remote snippets ------------------------------------------------------------
+
+MKDIRS = """
+for d in (ROOT, ROOT + '/in', ROOT + '/out'):
+    os.makedirs(d, exist_ok=True)
+for name in ('STOP', 'status.json'):
+    try:
+        os.remove(os.path.join(ROOT, name))
+    except FileNotFoundError:
+        pass
+print('ZTJSON:' + json.dumps({'ok': True, 'free_gb': __import__('shutil').disk_usage(ROOT).free / 1e9}))
+"""
+
+LAUNCH = """
+args = json.loads(WORKER_ARGS_JSON)
+logf = open(ROOT + '/worker.log', 'ab')
+p = subprocess.Popen([sys.executable, ROOT + '/worker.py', '--root', ROOT, *args],
+                     stdout=logf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                     start_new_session=True, env=dict(os.environ, PYTHONUNBUFFERED='1'))
+print('ZTJSON:' + json.dumps({'pid': p.pid}))
+"""
+
+PROBE = """
+st = {}
+try:
+    with open(ROOT + '/status.json') as fh:
+        st = json.load(fh)
+except Exception as err:
+    st = {'state': 'missing', 'error': str(err)}
+alive = False
+if st.get('pid'):
+    try:
+        os.kill(int(st['pid']), 0)
+        alive = True
+    except OSError:
+        alive = False
+outs = {}
+for name in os.listdir(ROOT + '/out'):
+    if name.endswith('.json') and name.startswith('vecs_'):
+        try:
+            with open(ROOT + '/out/' + name) as fh:
+                side = json.load(fh)
+            outs[str(side['index'])] = side
+        except Exception:
+            pass
+tail = ''
+if st.get('state') in ('error', 'missing') or not alive:
+    try:
+        with open(ROOT + '/worker.log', 'rb') as fh:
+            tail = fh.read()[-3000:].decode('utf-8', 'replace')
+    except Exception:
+        pass
+st.pop('trace', None)
+print('ZTJSON:' + json.dumps({'status': st, 'alive': alive, 'outputs': outs, 'now': __import__('time').time(), 'log_tail': tail}))
+"""
+
+STOP_WORKER = """
+open(ROOT + '/STOP', 'w').close()
+print('ZTJSON:' + json.dumps({'ok': True}))
+"""
+
+
+# Local helpers -------------------------------------------------------------
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def load_manifest(export_dir: Path) -> dict:
+    path = export_dir / MANIFEST
+    if not path.exists():
+        raise SystemExit(f"{path} not found: run `zimtonite index BOOK --external-embed` first")
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def done_shards(export_dir: Path, manifest: dict) -> set[int]:
+    return {
+        int(s["index"])
+        for s in manifest["shards"]
+        if (export_dir / s["vectors_file"]).exists()
+    }
+
+
+def find_export_dir(spool_dir: Path, book: str) -> Path:
+    matches = []
+    for path in glob.glob(str(spool_dir / "*.colab" / MANIFEST)):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                if json.load(fh).get("book_slug") == book:
+                    matches.append(Path(path).parent)
+        except (OSError, ValueError):
+            continue
+    if not matches:
+        raise SystemExit(f"no external-embed export for '{book}' under {spool_dir}")
+    return max(matches, key=lambda p: (p / MANIFEST).stat().st_mtime)
+
+
+def read_state(export_dir: Path) -> dict:
+    try:
+        with open(export_dir / STATE, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return {}
+
+
+def write_state(export_dir: Path, state: dict) -> None:
+    tmp = export_dir / f"{STATE}.tmp"
+    tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    os.replace(tmp, export_dir / STATE)
+
+
+def hf_token_file(explicit: str | None) -> tuple[Path | None, bool]:
+    """Returns ``(path, is_temporary)`` of a Hugging Face token file, if any."""
+    if explicit:
+        return Path(explicit), False
+    if os.environ.get("HF_TOKEN"):
+        fd, name = tempfile.mkstemp(prefix="zt-hf-")
+        with os.fdopen(fd, "w") as fh:
+            fh.write(os.environ["HF_TOKEN"])
+        return Path(name), True
+    default = Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface")) / "token"
+    return (default, False) if default.exists() else (None, False)
+
+
+def fmt_hours(secs: float) -> str:
+    return f"{secs / 3600:.1f} h" if secs >= 3600 else f"{secs / 60:.0f} min"
+
+
+class _Terminate(Exception):
+    pass
+
+
+def _raise_terminate(signum, frame):  # noqa: ARG001
+    raise _Terminate()
+
+
+# Commands ------------------------------------------------------------------
+
+
+def resolve_export_dir(args) -> Path:
+    if args.export_dir:
+        return Path(args.export_dir)
+    if not args.book:
+        raise SystemExit("give EXPORT_DIR or --book")
+    spool = Path(args.spool_dir) if args.spool_dir else Path(os.environ.get("ZIMTONITE_DATA_DIR", ".")) / "spool"
+    return find_export_dir(spool, args.book)
+
+
+def cmd_status(args) -> int:
+    export_dir = resolve_export_dir(args)
+    manifest = load_manifest(export_dir)
+    done = done_shards(export_dir, manifest)
+    total = len(manifest["shards"])
+    tok_left = sum(s["tokens_estimated"] for s in manifest["shards"] if int(s["index"]) not in done)
+    print(json.dumps({
+        "export_dir": str(export_dir),
+        "book": manifest["book_slug"],
+        "model": manifest["model_id"],
+        "dimensions": manifest["dimensions"],
+        "shards_done": len(done),
+        "shards_total": total,
+        "tokens_remaining_estimated": tok_left,
+        "parity_samples": len(manifest.get("reference_samples") or []),
+        "session": read_state(export_dir).get("session"),
+    }, indent=2))
+    return 0 if len(done) == total else EXIT_INCOMPLETE
+
+
+def cmd_cleanup(args) -> int:
+    export_dir = resolve_export_dir(args)
+    state = read_state(export_dir)
+    session = state.get("session")
+    if not session:
+        log("no recorded session")
+        return 0
+    Colab(shlex.split(args.colab), session, args.verbose).stop()
+    state["session"] = None
+    write_state(export_dir, state)
+    log(f"stopped session {session}")
+    return 0
+
+
+def cmd_run(args) -> int:
+    export_dir = resolve_export_dir(args)
+    manifest = load_manifest(export_dir)
+    shards = {int(s["index"]): s for s in manifest["shards"]}
+    done = done_shards(export_dir, manifest)
+    todo = [i for i in sorted(shards) if i not in done]
+    book = manifest["book_slug"]
+    if not todo:
+        log(f"all {len(shards)} shards already embedded for '{book}'")
+        print(f"next: zimtonite index {book} --external-embed")
+        return 0
+
+    hf_model = args.hf_model or (manifest["model_id"] if "/" in manifest["model_id"] else None)
+    if not hf_model and not args.fake:
+        raise SystemExit(
+            f"provider model '{manifest['model_id']}' is not a Hugging Face id; pass --hf-model"
+        )
+    if not manifest.get("reference_samples") and not args.allow_no_parity and not args.fake:
+        raise SystemExit(
+            "export has no parity reference samples (the online endpoint was unreachable during "
+            "export); pass --allow-no-parity to embed without the safety gate"
+        )
+
+    exe = shlex.split(args.colab)
+    tokens_left = sum(shards[i]["tokens_estimated"] for i in todo)
+    log(f"book={book} model={manifest['model_id']} dims={manifest['dimensions']} "
+        f"shards {len(done)}/{len(shards)} done, ~{tokens_left:,} tokens left")
+
+    probe = Colab(exe, "probe", args.verbose)
+    balance0, rate = probe.usage()
+    if balance0 is not None:
+        est_hours = tokens_left / max(args.assume_tps, 1) / 3600
+        est_units = est_hours * (rate or args.assume_rate)
+        log(f"compute units: balance {balance0:.1f}; estimate ~{fmt_hours(est_hours * 3600)} "
+            f"≈ {est_units:.0f} units at {args.assume_tps:,} tok/s (cap --max-units {args.max_units})")
+        if balance0 < args.min_balance:
+            raise SystemExit(f"compute unit balance {balance0:.1f} is below --min-balance {args.min_balance}")
+
+    state = read_state(export_dir)
+    if state.get("session"):
+        log(f"stopping leftover session {state['session']} from a previous run")
+        Colab(exe, state["session"], args.verbose).stop()
+
+    session = args.session or f"zt-{secrets.token_hex(3)}"
+    colab = Colab(exe, session, args.verbose)
+    state.update(session=session, started_at=time.time(), gpu=args.gpu)
+    write_state(export_dir, state)
+
+    old_handlers = {sig: signal.signal(sig, _raise_terminate) for sig in (signal.SIGTERM, signal.SIGHUP)}
+    started = time.time()
+    token_tmp: Path | None = None
+    token_is_temp = False
+    try:
+        # 1. Provision (wait for the shared GPU pool if needed).
+        deadline = time.time() + args.wait_gpu_mins * 60
+        while True:
+            proc = colab.new(args.gpu)
+            if proc.returncode == 0:
+                break
+            detail = (proc.stderr or proc.stdout).strip()[-600:]
+            if re.search(r"\b400\b|entitle|not allowed|terms", detail, re.I):
+                raise ColabError(f"cannot allocate {args.gpu}: {detail}")
+            if time.time() > deadline:
+                raise ColabError(f"no {args.gpu} available after {args.wait_gpu_mins} min: {detail}")
+            log(f"{args.gpu} not available yet; retrying in {args.retry_secs}s ({detail.splitlines()[-1] if detail else 'no detail'})")
+            time.sleep(args.retry_secs)
+        provisioned = time.time()
+        log(f"session {session} up with {args.gpu} in {provisioned - started:.0f}s")
+
+        # 2. Setup.
+        info = colab.exec_py(MKDIRS)
+        log(f"VM free disk: {info.get('free_gb', 0):.0f} GB")
+        if not args.skip_install:
+            log("installing packages on VM ...")
+            colab.install(args.pip)
+        colab.upload(WORKER, f"{REMOTE_ROOT}/worker.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmpd = Path(tmp)
+            (tmpd / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            (tmpd / "todo.json").write_text(json.dumps({"shards": todo}), encoding="utf-8")
+            colab.upload(tmpd / "manifest.json", f"{REMOTE_ROOT}/manifest.json")
+            colab.upload(tmpd / "todo.json", f"{REMOTE_ROOT}/todo.json")
+        if not args.fake:
+            token_tmp, token_is_temp = hf_token_file(args.hf_token_file)
+            if token_tmp:
+                colab.upload(token_tmp, f"{REMOTE_ROOT}/hf_token")
+                log("uploaded Hugging Face token (worker deletes it after reading)")
+
+        worker_args = ["--batch-size", str(args.batch_size), "--parity-min", str(args.parity_min),
+                       "--idle-exit-mins", str(args.idle_exit_mins)]
+        if args.fake:
+            worker_args.append("--fake")
+        else:
+            worker_args += ["--model", hf_model]
+        if args.max_seq_len:
+            worker_args += ["--max-seq-len", str(args.max_seq_len)]
+        if args.allow_no_parity:
+            worker_args.append("--allow-no-parity")
+        pid = colab.exec_py(f"WORKER_ARGS_JSON = {json.dumps(json.dumps(worker_args))}\n" + LAUNCH)["pid"]
+        log(f"worker started (pid {pid}); pipelining {len(todo)} shards, {args.ahead} ahead")
+
+        # 3. Pipeline: upload ahead, poll, download, verify.
+        uploaded: list[int] = []
+        pending = list(todo)
+        fetched: set[int] = set()
+        stop_requested = False
+        last_usage = time.time()
+        spent = 0.0
+        balance_known = balance0 is not None
+        last_print = 0.0
+        while True:
+            in_flight = [i for i in uploaded if i not in fetched]
+            while pending and len(in_flight) < args.ahead and not stop_requested:
+                idx = pending.pop(0)
+                src = export_dir / shards[idx]["chunks_file"]
+                t0 = time.time()
+                colab.upload(src, f"{REMOTE_ROOT}/in/{shards[idx]['chunks_file']}")
+                with tempfile.NamedTemporaryFile("w", suffix=".ready", delete=False) as fh:
+                    fh.write(sha256_file(src))
+                try:
+                    colab.upload(Path(fh.name), f"{REMOTE_ROOT}/in/chunks_{idx:04d}.ready")
+                finally:
+                    os.unlink(fh.name)
+                mb = src.stat().st_size / 1e6
+                log(f"uploaded shard {idx} ({mb:.0f} MB in {time.time() - t0:.0f}s)")
+                uploaded.append(idx)
+                in_flight.append(idx)
+
+            res = colab.exec_py(PROBE)
+            st, alive = res["status"], res["alive"]
+            for key, side in sorted(res["outputs"].items(), key=lambda kv: int(kv[0])):
+                idx = int(key)
+                if idx in fetched:
+                    continue
+                shard = shards[idx]
+                final = export_dir / shard["vectors_file"]
+                part = export_dir / f"{shard['vectors_file']}.part"
+                t0 = time.time()
+                colab.download(f"{REMOTE_ROOT}/out/{shard['vectors_file']}", part)
+                got = sha256_file(part)
+                if got != side["sha256"] or int(side["count"]) != int(shard["chunks_count"]):
+                    part.unlink(missing_ok=True)
+                    raise ColabError(f"shard {idx}: download verification failed (sha/count mismatch)")
+                os.replace(part, final)
+                colab.rm(f"{REMOTE_ROOT}/out/{shard['vectors_file']}")
+                colab.rm(f"{REMOTE_ROOT}/out/vecs_{idx:04d}.json")
+                fetched.add(idx)
+                done.add(idx)
+                tps = side["tokens"] / side["seconds"] if side.get("seconds") else 0
+                log(f"shard {idx} done: {side['count']:,} vectors, {tps:,.0f} tok/s, "
+                    f"downloaded in {time.time() - t0:.0f}s [{len(done)}/{len(shards)}]")
+
+            state_name = st.get("state")
+            if st.get("parity") and not state.get("parity"):
+                state["parity"] = st["parity"]
+                write_state(export_dir, state)
+                log(f"parity gate: {st['parity']}")
+            if state_name == "error":
+                raise ColabError(f"worker failed: {st.get('error')}\n{res.get('log_tail', '')}")
+            if not alive and state_name not in ("done", "stopped", "idle_exit"):
+                raise ColabError(f"worker process died (state={state_name})\n{res.get('log_tail', '')}")
+            # Outputs are written before the worker changes state, so this probe
+            # already fetched everything a finished worker produced.
+            if all(i in fetched for i in todo) or state_name in ("done", "stopped", "idle_exit"):
+                break
+
+            now = time.time()
+            if now - last_usage >= args.usage_secs:
+                bal, rate_now = colab.usage()
+                rate = rate_now or rate
+                if balance_known and bal is not None:
+                    spent = balance0 - bal
+                last_usage = now
+            if not balance_known or spent <= 0:
+                spent = (now - provisioned) / 3600 * (rate or args.assume_rate)
+            if spent >= args.max_units and not stop_requested:
+                log(f"compute-unit cap reached ({spent:.1f} >= {args.max_units}); finishing current shard")
+                colab.exec_py(STOP_WORKER)
+                stop_requested = True
+            if spent >= args.max_units * 1.15:
+                log("hard budget cap exceeded; stopping now")
+                break
+            if now - last_print >= 300:
+                log(f"worker {state_name}: shard {st.get('current_shard')} | "
+                    f"{st.get('tok_per_s', 0):,.0f} tok/s | ~{spent:.1f} units spent | "
+                    f"{len(done)}/{len(shards)} shards")
+                last_print = now
+            time.sleep(args.poll)
+    except (KeyboardInterrupt, _Terminate):
+        log("interrupted")
+    except ColabError as err:
+        log(f"error: {err}")
+    finally:
+        for sig, handler in old_handlers.items():
+            signal.signal(sig, handler)
+        if token_tmp and token_is_temp:
+            token_tmp.unlink(missing_ok=True)
+        if args.keep:
+            log(f"--keep: leaving session {session} running (stop with `colab stop -s {session}`)")
+        else:
+            log(f"stopping session {session} ...")
+            colab.stop()
+            state["session"] = None
+        state["last_run_secs"] = time.time() - started
+        write_state(export_dir, state)
+
+    done = done_shards(export_dir, manifest)
+    log(f"{len(done)}/{len(shards)} shards embedded; runtime {fmt_hours(time.time() - started)}")
+    if len(done) == len(shards):
+        print(f"next: zimtonite index {book} --external-embed")
+        return 0
+    print(f"incomplete: rerun `{Path(sys.argv[0]).name} run {export_dir}` to continue")
+    return EXIT_INCOMPLETE
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def common(p):
+        p.add_argument("export_dir", nargs="?", help="spool/<job_id>.colab export directory")
+        p.add_argument("--book", help="find the export for this book slug instead")
+        p.add_argument("--spool-dir", help="zimtonite spool dir (default $ZIMTONITE_DATA_DIR/spool)")
+        p.add_argument("--colab", default=os.environ.get("ZT_COLAB_CLI", "colab"),
+                       help="colab CLI command (default: colab)")
+        p.add_argument("-v", "--verbose", action="store_true")
+
+    run = sub.add_parser("run", help="embed missing shards on a Colab GPU")
+    common(run)
+    run.add_argument("--gpu", default="G4", help="T4, L4, G4, A100, H100 (default G4)")
+    run.add_argument("--max-units", type=float, default=60.0, help="compute-unit budget for this run")
+    run.add_argument("--min-balance", type=float, default=5.0)
+    run.add_argument("--hf-model", help="Hugging Face model id (default: manifest model_id)")
+    run.add_argument("--hf-token-file", help="file holding a Hugging Face token for gated models")
+    run.add_argument("--batch-size", type=int, default=256)
+    run.add_argument("--max-seq-len", type=int)
+    run.add_argument("--parity-min", type=float, default=0.99)
+    run.add_argument("--allow-no-parity", action="store_true")
+    run.add_argument("--ahead", type=int, default=3, help="shards uploaded ahead of the GPU")
+    run.add_argument("--poll", type=float, default=30.0, help="seconds between status polls")
+    run.add_argument("--usage-secs", type=float, default=300.0)
+    run.add_argument("--wait-gpu-mins", type=float, default=30.0)
+    run.add_argument("--retry-secs", type=float, default=120.0)
+    run.add_argument("--idle-exit-mins", type=float, default=15.0)
+    run.add_argument("--assume-tps", type=int, default=80_000, help="tokens/s for estimates")
+    run.add_argument("--assume-rate", type=float, default=10.0, help="units/hour when unknown")
+    run.add_argument("--pip", nargs="+", default=["sentence-transformers>=5", "zstandard"])
+    run.add_argument("--skip-install", action="store_true")
+    run.add_argument("--session", help="session name (default zt-<random>)")
+    run.add_argument("--keep", action="store_true", help="do not stop the VM at the end")
+    run.add_argument("--fake", action="store_true", help=argparse.SUPPRESS)
+    run.set_defaults(func=cmd_run)
+
+    st = sub.add_parser("status", help="show local progress of an export")
+    common(st)
+    st.set_defaults(func=cmd_status)
+
+    cl = sub.add_parser("cleanup", help="stop the session recorded for an export")
+    common(cl)
+    cl.set_defaults(func=cmd_cleanup)
+
+    args = ap.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

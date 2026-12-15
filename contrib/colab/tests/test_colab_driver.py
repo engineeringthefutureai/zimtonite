@@ -1,0 +1,189 @@
+"""Local tests for the Colab driver and worker (no network, no GPU).
+
+Run: python3 -m unittest discover -s contrib/colab/tests -v
+Needs either the ``zstandard`` module or the ``zstd`` command.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import math
+import os
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+
+import worker  # noqa: E402
+import zt_colab  # noqa: E402
+
+DIMS = 8
+
+
+def make_export(root: Path, shards: int = 3, per_shard: int = 5, samples: bool = False) -> dict:
+    root.mkdir(parents=True, exist_ok=True)
+    manifest = {
+        "format_version": 1,
+        "job_id": "00000000-0000-0000-0000-000000000001",
+        "book_slug": "test_book",
+        "zim_uuid": "zim",
+        "chunker_version": 3,
+        "adapter": "openai_compatible",
+        "model_id": "google/embeddinggemma-300m",
+        "dimensions": DIMS,
+        "normalization": "l2",
+        "query_prefix": "task: search result | query: ",
+        "doc_prefix": "title: none | text: ",
+        "vector_format": "f16",
+        "total_chunks": shards * per_shard,
+        "total_tokens_estimated": 0,
+        "shard_chunks": per_shard,
+        "shards": [],
+        "reference_samples": [],
+    }
+    chunk_id = 2**64 - 1  # exercise full u64 range
+    for idx in range(shards):
+        lines = []
+        for _ in range(per_shard):
+            lines.append(json.dumps({"id": chunk_id, "n": 12, "p": f"title: none | text: Doc {chunk_id}\n\nbody"}))
+            chunk_id -= 7
+        name = f"chunks_{idx:04d}.jsonl.zst"
+        (root / name).write_bytes(worker.zstd_compress(("\n".join(lines) + "\n").encode()))
+        manifest["shards"].append({
+            "index": idx, "first_chunk": idx * per_shard, "chunks_file": name,
+            "chunks_count": per_shard, "tokens_estimated": 12 * per_shard,
+            "vectors_file": f"vecs_{idx:04d}.f16.zst",
+        })
+    if samples:
+        manifest["reference_samples"] = [{"chunk_id": 1, "prompt": "title: none | text: x", "vector": [1.0] + [0.0] * (DIMS - 1)}]
+    (root / zt_colab.MANIFEST).write_text(json.dumps(manifest))
+    return manifest
+
+
+class DriverTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.export = self.base / "spool" / "job.colab"
+        self.home = self.base / "fake-home"
+        os.environ["FAKE_COLAB_HOME"] = str(self.home)
+        os.environ.pop("FAKE_COLAB_FAIL_NEW", None)
+        self.colab = f"{sys.executable} {HERE / 'fake_colab.py'}"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_driver(self, *extra: str) -> int:
+        args = ["run", str(self.export), "--colab", self.colab, "--fake", "--skip-install",
+                "--allow-no-parity", "--poll", "0.2", "--retry-secs", "0.1", "--ahead", "2", *extra]
+        with redirect_stdout(io.StringIO()) as out:
+            code = zt_colab.main(args)
+        self.output = out.getvalue()
+        return code
+
+    def calls(self) -> list[list[str]]:
+        path = self.home / "calls.log"
+        return [json.loads(l) for l in path.read_text().splitlines()] if path.exists() else []
+
+    def assert_vectors_match_chunks(self, manifest: dict) -> None:
+        for shard in manifest["shards"]:
+            ids, _ = worker.read_chunk_shard(str(self.export / shard["chunks_file"]))
+            data = worker.zstd_decompress((self.export / shard["vectors_file"]).read_bytes())
+            dims, vec_ids, vecs = worker.decode_vector_shard(data)
+            self.assertEqual(dims, DIMS)
+            self.assertEqual(sorted(vec_ids), sorted(ids))
+            for v in vecs:
+                self.assertAlmostEqual(math.sqrt(sum(x * x for x in v)), 1.0, delta=1e-2)
+
+    def test_full_run_retries_gpu_embeds_all_and_stops_vm(self):
+        os.environ["FAKE_COLAB_FAIL_NEW"] = "1"
+        manifest = make_export(self.export)
+        self.assertEqual(self.run_driver(), 0, self.output)
+        self.assertIn("next: zimtonite index test_book --external-embed", self.output)
+        self.assert_vectors_match_chunks(manifest)
+        names = [c[0] for c in self.calls()]
+        self.assertEqual(names.count("new"), 2, "retried after pool exhaustion")
+        self.assertEqual(names[-1], "stop")
+        self.assertFalse(any((self.home / "sessions").iterdir()), "VM stopped")
+        state = json.loads((self.export / zt_colab.STATE).read_text())
+        self.assertIsNone(state["session"])
+        self.assertFalse(list(self.export.glob("*.part")))
+
+    def test_rerun_only_embeds_missing_shards(self):
+        manifest = make_export(self.export)
+        self.assertEqual(self.run_driver(), 0, self.output)
+        (self.export / "vecs_0001.f16.zst").unlink()
+        (self.home / "calls.log").unlink()
+        self.assertEqual(self.run_driver(), 0, self.output)
+        uploads = [c for c in self.calls() if c[0] == "upload" and "chunks_" in c[-1] and c[-1].endswith(".zst")]
+        self.assertEqual([Path(c[-1]).name for c in uploads], ["chunks_0001.jsonl.zst"])
+        self.assert_vectors_match_chunks(manifest)
+
+    def test_nothing_to_do_does_not_provision(self):
+        make_export(self.export, shards=1)
+        self.assertEqual(self.run_driver(), 0)
+        (self.home / "calls.log").unlink()
+        self.assertEqual(self.run_driver(), 0)
+        self.assertNotIn("new", [c[0] for c in self.calls()])
+
+    def test_budget_cap_stops_early_and_reports_incomplete(self):
+        make_export(self.export, shards=4)
+        code = self.run_driver("--max-units", "0.0000001", "--ahead", "1")
+        self.assertEqual(code, zt_colab.EXIT_INCOMPLETE, self.output)
+        self.assertEqual(self.calls()[-1][0], "stop")
+        done = zt_colab.done_shards(self.export, json.loads((self.export / zt_colab.MANIFEST).read_text()))
+        self.assertLess(len(done), 4)
+
+    def test_missing_parity_samples_refused_without_flag(self):
+        make_export(self.export)
+        with self.assertRaises(SystemExit):
+            zt_colab.main(["run", str(self.export), "--colab", self.colab])
+
+    def test_find_export_by_book(self):
+        make_export(self.export)
+        found = zt_colab.find_export_dir(self.base / "spool", "test_book")
+        self.assertEqual(found, self.export)
+
+
+class WorkerTest(unittest.TestCase):
+    def test_split_body_windows_cover_text(self):
+        body = " ".join(f"w{i}" for i in range(400))
+        parts = worker.split_body(body, 4)
+        self.assertEqual(len(parts), 4)
+        self.assertEqual(" ".join(parts).split(), body.split())
+
+    def test_overlong_prompts_are_split_and_pooled(self):
+        backend = worker.FakeBackend(32)
+        backend.max_len = 10  # fake lengths are len(prompt) // 4
+        prompts = ["title: none | text: short", "title: none | text: " + "word " * 100]
+        vecs, tokens, splits = worker.embed_prompts(backend, prompts, DIMS, "title: none | text: ")
+        self.assertEqual(splits, 1)
+        self.assertEqual(len(vecs), 2)
+        for v in vecs:
+            self.assertAlmostEqual(math.sqrt(sum(float(x) ** 2 for x in v)), 1.0, places=5)
+
+    def test_parity_gate_failure_is_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = make_export(root / "export", shards=1, samples=True)
+            (root / "manifest.json").write_text(json.dumps(manifest))
+            (root / "todo.json").write_text(json.dumps({"shards": [0]}))
+            original = worker.SentenceTransformersBackend
+            worker.SentenceTransformersBackend = lambda *a, **k: worker.FakeBackend(32)
+            try:
+                code = worker.main(["--root", str(root), "--model", "x/y"])
+            finally:
+                worker.SentenceTransformersBackend = original
+            status = json.loads((root / "status.json").read_text())
+            self.assertEqual(code, 1)
+            self.assertEqual(status["state"], "error")
+            self.assertIn("parity gate failed", status["error"])
+
+
+if __name__ == "__main__":
+    unittest.main()
