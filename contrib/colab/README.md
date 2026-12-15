@@ -17,8 +17,9 @@ No notebook, SSH, tunnel or Google Drive is involved. Design and rationale:
    Open <https://colab.research.google.com> once and accept the terms, then
    run `colab sessions`. It prints a sign-in link; paste the code back. The
    token is cached in your keyring.
-3. Gated models (EmbeddingGemma is gated): accept the license on its Hugging
-   Face page, then `huggingface-cli login` or export `HF_TOKEN`. The driver
+3. Gated models only (EmbeddingGemma 1 is gated; `google/embeddinggemma-2` is
+   Apache-2.0 and is not): accept the license on its Hugging Face page, then
+   `huggingface-cli login` or export `HF_TOKEN`. The driver
    uploads the token to your own VM, and the worker deletes it after reading.
 4. Keep your normal **online** embedding endpoint (the one that embeds search
    queries) running during step 1 below. It embeds 32 reference chunks so the
