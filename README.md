@@ -22,7 +22,7 @@ Zimtonite is a self-contained binary that replaces `kiwix-serve` for self-hoster
 - **Built-in ZIM content server:** Serves articles, images, and media directly over `kiwix-serve`-compatible `/content/{book}/{path}` routes with HTTP range requests, memory-mapped ZIM files, and an LRU cluster cache.
 - **Section-level hybrid search:** Fuses dense vector similarity (`usearch`), BM25 (`Tantivy`), and exact/redirect title matches using reciprocal rank fusion (`k = 60`). Reading and keyword search continue working automatically if the embedding server is unavailable.
 - **Pointer-only index:** Stores structural pointers into the ZIM (`chunk_id`, `book_id`, `entry_idx`, `section_ord`, `para_start`, `para_end`, `kind`, `tokens`, `text_hash`) rather than duplicating article text; snippets and passages are re-extracted on demand from the ZIM.
-- **External embeddings only:** Calls external HTTP embedding servers via `openai-compatible` (`/v1/embeddings` — e.g., local EmbeddingGemma 2 on llama.cpp, vLLM, TEI, or Ollama) or `gemini` (Gemini Embedding 2), with cost estimation and budget guards.
+- **External embeddings only:** Calls external HTTP embedding servers via `openai-compatible` (`/v1/embeddings` — e.g., local EmbeddingGemma 2 on llama.cpp, vLLM, TEI, or Ollama) or `gemini` (Gemini Embedding 2), with cost estimation and budget guards. Supports separating an always-on query endpoint (`base_url`) from one or more optional batch indexing endpoints (`batch_urls` / `ZIMTONITE_EMBED_BATCH_URLS` / `--batch-url`) with concurrent distribution, automatic failover, and periodic health probing (`ZIMTONITE_EMBED_BATCH_PROBE_SECS`, default 60s) when batch hosts are offline for hours or days.
 - **Unified Web UI:** Server-rendered (`axum`, `maud`, `htmx`, Server-Sent Events) covering reader views (library grid, article view with search header, search results) and admin tools (library management, resumable OPDS downloads, durable multi-stage indexing jobs with live progress, search debug view, provider testing, system metrics).
 - **MCP server:** Exposes three tools (`search`, `read`, `sources`) over Streamable HTTP (`/mcp`) and stdio via `rmcp`, keeping per-turn prompt overhead minimal.
 - **Operations & CLI:** Designed around `zimtonite serve`, `zimtonite index <book>`, and `zimtonite eval`, plus a Prometheus `/metrics` endpoint.
@@ -40,8 +40,8 @@ flowchart LR
     Content --> Storage["Embedded Storage (ZIM files · Tantivy · usearch · SQLite)"]
     Search --> Storage
     Jobs --> Storage
-    Search -- "Query embeddings (HTTP)" --> Embed["External Embedding Server (OpenAI-compatible / Gemini)"]
-    Jobs -- "Batch chunk embeddings (HTTP)" --> Embed
+    Search -- "Query embeddings (HTTP)" --> EmbedOnline["Online Query Endpoint (base_url)"]
+    Jobs -- "Batch chunk embeddings (HTTP, resilient pool)" --> EmbedBatch["Batch Endpoints (batch_urls, defaults to base_url)"]
 ```
 
 ## Documentation
@@ -82,6 +82,8 @@ docker run -d --name zimtonite \
   -p 8080:8080 \
   -v /path/to/data:/data \
   -e ZIMTONITE_EMBED_BASE_URL=http://host.docker.internal:11434/v1 \
+  -e ZIMTONITE_EMBED_BATCH_URLS=http://gpu-node-1:11434/v1,http://gpu-node-2:11434/v1 \
+  -e ZIMTONITE_EMBED_BATCH_PROBE_SECS=60 \
   -e ZIMTONITE_EMBED_MODEL=embeddinggemma-2:latest \
   -e ZIMTONITE_EMBED_DIMENSIONS=256 \
   -e ZIMTONITE_ADMIN_PASSWORD=change-me \
@@ -92,7 +94,9 @@ Run headless indexing or evaluation with the same image:
 
 ```bash
 docker run --rm -v /path/to/data:/data ghcr.io/<org>/zimtonite:latest \
-  index <book> --provider default-openai
+  index <book> --provider default-openai \
+  --batch-url http://gpu-node-1:11434/v1 --batch-url http://gpu-node-2:11434/v1 \
+  --batch-probe-secs 60
 
 docker run --rm -v /path/to/data:/data ghcr.io/<org>/zimtonite:latest \
   eval --questions /usr/local/share/zimtonite/eval/benchmark_en_100.json --mode hybrid

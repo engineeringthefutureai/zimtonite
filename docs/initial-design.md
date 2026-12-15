@@ -72,10 +72,10 @@ Indexing runs as a durable background job per book, with named stages, checkpoin
 - **Usable early.** Keyword search for a book goes live when stage 2 finishes. Semantic search turns on after stage 5, so a book is searchable long before its embeddings are done.
 - **Live progress.** For each stage: done and total, rate as a moving average, ETA, tokens sent, spend so far for cloud providers, and counts of errors and retries. Updates stream to the UI over Server-Sent Events.
 - **Durable.** Job state and checkpoints live in SQLite. After a restart the job resumes. Jobs can be paused, resumed and cancelled.
-- **Backpressure.** Configurable concurrency toward the embedding server, adaptive batch size, and retries with backoff. After repeated failures (the server is down, say) the job pauses itself and the UI says why.
+- **Backpressure & multi-endpoint batch pool.** Concurrent dispatch across all healthy batch endpoints configured for the provider, adaptive batch sizing, and immediate failover if a node goes offline. When all batch endpoints are unavailable (e.g., on-demand GPU hosts powered down for hours or days), the job waits while staying responsive to pause/cancel and periodically probes down endpoints (`ZIMTONITE_EMBED_BATCH_PROBE_SECS` / `--batch-probe-secs`, default 60s) until one recovers.
 - **Budget guard.** A cloud job starts only after its estimated cost is confirmed. An optional hard cap stops it.
 - **Queue and logs.** One heavy job at a time by default, with a visible queue. Each job has a log you can view and download.
-- **Headless.** `zimtonite index <book>` runs the same job from the command line against the same state, so a build started there also shows in the UI.
+- **Headless.** `zimtonite index <book>` runs the same job from the command line against the same state, so a build started there also shows in the UI. Transient `--batch-url` (repeatable or comma-separated) and `--batch-probe-secs` flags override batch indexing URLs for that run without altering online search settings or SQLite rows.
 
 ## Chunking and the pointer-only index
 
@@ -114,7 +114,8 @@ Zimtonite never runs a model. It calls an external embedding server over HTTP, f
 | gemini | The Gemini API (Gemini Embedding 2) | Testing without a GPU; small ZIMs |
 
 - **One model per index.** Each index records adapter, model id, dimensions, normalization and how queries and documents are formatted. A query that would use a different model is refused, and switching models means reindexing.
-- **Setup from the UI.** Add a provider, then use **Test** to check reachability, list the model, read its dimensions and time a sample batch. That timing feeds the scan stage's ETA.
+- **Online vs. batch endpoints.** Online semantic and hybrid search always calls the provider's primary `base_url` (e.g., an always-on cluster service). Each provider also accepts an optional list of `batch_urls` (configured in the Admin UI or seeded via `ZIMTONITE_EMBED_BATCH_URLS`); when empty, Stage 3 batch indexing reuses `base_url`, and when populated, batches are distributed round-robin across all healthy batch endpoints.
+- **Setup from the UI.** Add a provider, then use **Test** to probe the primary online URL and every configured batch URL, check reachability, read dimensions, and time a sample batch. Offline batch nodes are tolerated during indexing and automatically retried when they come back online.
 - **Dimensions.** EmbeddingGemma 2 embeds at 768 and the index stores 256-d int8 (M0 decides). Gemini Embedding 2 is requested at 768, not its default 3,072.
 - **Cost.** At $0.20 per 1M tokens, the full English Wikipedia (5–6B tokens) costs roughly $1,000–1,200 on Gemini. The scan stage shows the estimate before anything is spent.
 - **Privacy.** Cloud providers receive chunk text. The UI says so when a cloud provider is picked for a book.
@@ -175,7 +176,7 @@ The MCP server exposes three tools over Streamable HTTP at `/mcp`, built on the 
 Zimtonite ships as one static binary, also published as a Docker image. Startup config is minimal; everything else is set in the UI and stored in SQLite.
 
 - **Command line.** `zimtonite serve` runs everything. `zimtonite index <book>` runs a job headless. `zimtonite eval` runs the benchmark.
-- **Startup config.** Bind address, data directory and an optional admin password hash, as flags, environment variables or a small TOML file.
+- **Startup config.** Bind address, data directory, optional admin password hash, and optional embedding seeding (`ZIMTONITE_EMBED_BASE_URL`, `ZIMTONITE_EMBED_BATCH_URLS`, `ZIMTONITE_EMBED_BATCH_PROBE_SECS`, `ZIMTONITE_EMBED_MODEL`, `ZIMTONITE_EMBED_DIMENSIONS`) as flags, environment variables or a small TOML file.
 - **Data directory.** `zims/`, `indexes/<book>/` (Tantivy, usearch, manifest), `spool/` (temporary, during builds) and `zimtonite.db` (SQLite).
 - **Storage.** Keep indexes on SSD. Nearest-neighbor search makes random reads, and HDDs miss the latency target.
 - **Metrics.** A Prometheus `/metrics` endpoint covering request latencies, job progress and embedding-server errors.
