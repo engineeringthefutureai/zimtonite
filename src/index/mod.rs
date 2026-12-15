@@ -2,6 +2,7 @@
 
 pub mod batch_pool;
 pub mod bundle;
+pub mod external;
 pub mod manifest;
 pub mod runner;
 pub mod spool;
@@ -14,6 +15,10 @@ pub use batch_pool::{BatchEndpoint, BatchEndpointPool};
 pub use bundle::{
     export_book_bundle, import_book_bundle, peek_bundle_metadata, BundleMetadata, BundleParts,
     ImportBundleReport, BUNDLE_FORMAT_VERSION, BUNDLE_METADATA_FILENAME,
+};
+pub use external::{
+    external_embed_dir, ExternalManifest, ExternalShard, ReferenceSample,
+    DEFAULT_EXTERNAL_SHARD_CHUNKS, EXTERNAL_MANIFEST_FILENAME,
 };
 pub use manifest::{
     activate_staging_dir, book_index_dir, book_staging_dir, book_staging_dir_for_mode,

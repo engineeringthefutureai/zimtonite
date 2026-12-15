@@ -32,7 +32,8 @@ pub fn aliases_spool_path(spool_dir: &Path, job_id: Uuid) -> PathBuf {
     spool_dir.join(format!("{job_id}.aliases.json"))
 }
 
-/// Deletes all temporary spool files for `job_id` (ignoring missing files).
+/// Deletes all temporary spool files for `job_id` (ignoring missing files),
+/// including the external-embed export directory `spool/<job_id>.colab/`.
 pub fn delete_spool(spool_dir: &Path, job_id: Uuid) -> Result<()> {
     for path in [
         chunk_spool_path(spool_dir, job_id),
@@ -44,6 +45,12 @@ pub fn delete_spool(spool_dir: &Path, job_id: Uuid) -> Result<()> {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(ZimtoniteError::Io(err)),
         }
+    }
+    let external_dir = spool_dir.join(format!("{job_id}.colab"));
+    match std::fs::remove_dir_all(&external_dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(ZimtoniteError::Io(err)),
     }
     Ok(())
 }

@@ -18,6 +18,7 @@ use crate::config::Config;
 use crate::embed::{truncate_and_l2_normalize, EmbeddingClient};
 use crate::error::{Result, ZimtoniteError};
 use crate::index::batch_pool::BatchEndpointPool;
+use crate::index::external::format_chunk_for_embedding;
 use crate::index::manifest::{
     book_index_dir, book_staging_dir_for_mode, promote_staging_item, read_manifest,
     verify_manifest, write_manifest_atomic, MANIFEST_FILENAME, TANTIVY_SUBDIR, VECTORS_FILENAME,
@@ -2403,14 +2404,6 @@ fn slice_wave_into_batches(
         out.push(current);
     }
     out
-}
-
-fn format_chunk_for_embedding(rec: &SpoolChunkRecord) -> String {
-    if rec.section_title.is_empty() {
-        format!("{}\n\n{}", rec.title, rec.text)
-    } else {
-        format!("{} - {}\n\n{}", rec.title, rec.section_title, rec.text)
-    }
 }
 
 async fn embed_batch_with_transient_retries(
