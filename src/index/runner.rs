@@ -184,6 +184,7 @@ impl Default for JobRunnerOptions {
 
 /// JSON checkpoint persisted inside [`JobRecord::checkpoint`] for crash/restart recovery.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct JobCheckpoint {
     /// Execution mode of this job.
     #[serde(default)]
@@ -548,6 +549,7 @@ impl JobRunner {
             let started = Instant::now();
             let mut tracker = RateTracker::new(0.3);
             let mut last_tick = Instant::now();
+            let mut last_log = Instant::now();
 
             for idx in 0..entry_count {
                 if idx % 2000 == 0 {
@@ -565,7 +567,15 @@ impl JobRunner {
                         job_owned.items_done = u64::from(idx);
                         let rate = tracker.record(u64::from(idx), started.elapsed());
                         let eta = tracker.eta_seconds(job_owned.items_done, job_owned.items_total);
-                        emit_progress_with(&progress_tx, &job_owned, rate, eta, None);
+                        emit_progress_with(
+                            &progress_tx,
+                            &job_owned,
+                            Some(&ckpt_owned),
+                            rate,
+                            eta,
+                            None,
+                        );
+                        log_stage_progress_if_due(&mut last_log, &job_owned, &ckpt_owned, rate, eta);
                         last_tick = Instant::now();
                     }
                 }
@@ -603,7 +613,14 @@ impl JobRunner {
             ckpt_owned.tokens_estimated = estimated_tokens;
             job_owned.items_done = u64::from(entry_count);
             job_owned.estimated_cost_usd = estimated_cost;
-            emit_progress_with(&progress_tx, &job_owned, rate, None, Some("scan completed".into()));
+            emit_progress_with(
+                &progress_tx,
+                &job_owned,
+                Some(&ckpt_owned),
+                rate,
+                None,
+                Some("scan completed".into()),
+            );
 
             if let Some(p) = provider_cloned.as_ref() {
                 if p.is_cloud && job_owned.mode != JobMode::KeywordOnly && !ckpt_owned.cost_confirmed
@@ -725,6 +742,7 @@ impl JobRunner {
             let mut batch_articles = 0_usize;
             let mut batch_start = Instant::now();
             let mut last_progress = Instant::now();
+            let mut last_log = Instant::now();
             let mut tracker = RateTracker::new(0.3);
 
             let mut cursor = ckpt_owned.next_entry_idx;
@@ -761,7 +779,30 @@ impl JobRunner {
                     {
                         entries_since_tick = 0;
                         job_owned.items_done = u64::from(cursor);
-                        emit_progress_with(&progress_tx, &job_owned, tracker.rate(), None, None);
+                        let eta = if ckpt_owned.total_html_articles > ckpt_owned.articles_processed
+                        {
+                            tracker.eta_seconds(
+                                ckpt_owned.articles_processed,
+                                ckpt_owned.total_html_articles,
+                            )
+                        } else {
+                            tracker.eta_seconds(job_owned.items_done, job_owned.items_total)
+                        };
+                        emit_progress_with(
+                            &progress_tx,
+                            &job_owned,
+                            Some(&ckpt_owned),
+                            tracker.rate(),
+                            eta,
+                            None,
+                        );
+                        log_stage_progress_if_due(
+                            &mut last_log,
+                            &job_owned,
+                            &ckpt_owned,
+                            tracker.rate(),
+                            eta,
+                        );
                         last_progress = Instant::now();
                         if let Some(stopped) = check_control_with(
                             &jobs,
@@ -839,6 +880,7 @@ impl JobRunner {
                         eta,
                         None,
                     )?;
+                    log_stage_progress_if_due(&mut last_log, &job_owned, &ckpt_owned, rate, eta);
                     last_progress = Instant::now();
                 }
             }
@@ -997,6 +1039,7 @@ impl JobRunner {
         let mut consecutive_errors = 0_usize;
         let mut unavailable_rounds = 0_usize;
         let mut tracker = RateTracker::new(0.3);
+        let mut last_log = Instant::now();
 
         struct QueuedChunk {
             record: SpoolChunkRecord,
@@ -1067,7 +1110,7 @@ impl JobRunner {
                     if res.reachable {
                         let msg = format!("batch embedding endpoint online: {url}");
                         let _ = self.jobs.append_job_log(job.id, "info", &msg);
-                        self.emit_progress(job, tracker.rate(), None, Some(msg));
+                        self.emit_progress(job, Some(ckpt), tracker.rate(), None, Some(msg));
                     }
                 }
             }
@@ -1366,6 +1409,7 @@ impl JobRunner {
                         ckpt.current_batch_size = batch_size;
                         let eta = tracker.eta_seconds(job.items_done, job.items_total);
                         self.save_checkpoint_with_rate(job, ckpt, last_rate, eta, None)?;
+                        log_stage_progress_if_due(&mut last_log, job, ckpt, last_rate, eta);
                     }
                 }
                 Err(err) if err.is_embedding_unavailable() => {
@@ -1491,6 +1535,7 @@ impl JobRunner {
             let mut batch_count = 0_u64;
             let mut batch_start = Instant::now();
             let mut tracker = RateTracker::new(0.3);
+            let mut last_log = Instant::now();
 
             while let Some((chunk_id, vector)) = reader.read_next()? {
                 if added % 500 == 0 {
@@ -1525,6 +1570,7 @@ impl JobRunner {
                         eta,
                         None,
                     )?;
+                    log_stage_progress_if_due(&mut last_log, &job_owned, &ckpt_owned, rate, eta);
                 }
             }
 
@@ -1723,11 +1769,19 @@ impl JobRunner {
     fn emit_progress(
         &self,
         job: &JobRecord,
+        ckpt: Option<&JobCheckpoint>,
         rate_per_sec: f64,
         eta_seconds: Option<u64>,
         message: Option<String>,
     ) {
-        emit_progress_with(&self.progress_tx, job, rate_per_sec, eta_seconds, message);
+        emit_progress_with(
+            &self.progress_tx,
+            job,
+            ckpt,
+            rate_per_sec,
+            eta_seconds,
+            message,
+        );
     }
 }
 
@@ -1779,17 +1833,44 @@ fn save_checkpoint_with(
     job.checkpoint = Some(serde_json::to_string(ckpt)?);
     job.updated_at = Utc::now();
     jobs.update_job(job)?;
-    emit_progress_with(progress_tx, job, rate_per_sec, eta_seconds, message);
+    emit_progress_with(
+        progress_tx,
+        job,
+        Some(ckpt),
+        rate_per_sec,
+        eta_seconds,
+        message,
+    );
     Ok(())
 }
 
 fn emit_progress_with(
     progress_tx: &broadcast::Sender<JobProgressEvent>,
     job: &JobRecord,
+    ckpt: Option<&JobCheckpoint>,
     rate_per_sec: f64,
     eta_seconds: Option<u64>,
     message: Option<String>,
 ) {
+    let elapsed_secs =
+        u64::try_from((Utc::now() - job.created_at).num_seconds().max(0)).unwrap_or(0);
+    let rate_unit = match job.stage {
+        JobStage::Scan => "entries/s",
+        JobStage::KeywordIndex => "articles/s",
+        JobStage::Embed | JobStage::VectorIndex => "chunks/s",
+        JobStage::VerifyActivate => "steps/s",
+    }
+    .to_string();
+    let chunks_processed = ckpt
+        .map(|c| match job.stage {
+            JobStage::KeywordIndex => c.chunks_spooled,
+            JobStage::Embed => c.chunks_embedded,
+            JobStage::VectorIndex | JobStage::VerifyActivate => {
+                c.chunks_embedded.max(c.chunks_spooled)
+            }
+            JobStage::Scan => 0,
+        })
+        .unwrap_or(0);
     let event = JobProgressEvent {
         job_id: job.id,
         book_id: job.book_id,
@@ -1805,10 +1886,51 @@ fn emit_progress_with(
         spend_usd: job.spend_usd,
         error_count: job.error_count,
         retry_count: job.retry_count,
+        articles_processed: ckpt.map(|c| c.articles_processed).unwrap_or(0),
+        total_html_articles: ckpt.map(|c| c.total_html_articles).unwrap_or(0),
+        indexed_articles: ckpt.map(|c| c.indexed_articles).unwrap_or(0),
+        chunks_processed,
+        tokens_estimated: ckpt.map(|c| c.tokens_estimated).unwrap_or(0),
+        elapsed_secs,
+        rate_unit,
         message,
         timestamp: Utc::now(),
     };
     let _ = progress_tx.send(event);
+}
+
+fn log_stage_progress_if_due(
+    last_log: &mut Instant,
+    job: &JobRecord,
+    ckpt: &JobCheckpoint,
+    rate: f64,
+    eta: Option<u64>,
+) {
+    if last_log.elapsed() < Duration::from_secs(30) {
+        return;
+    }
+    *last_log = Instant::now();
+    let pct = if job.items_total == 0 {
+        0.0
+    } else {
+        (job.items_done as f64 / job.items_total as f64) * 100.0
+    };
+    let chunks = ckpt.chunks_embedded.max(ckpt.chunks_spooled);
+    tracing::info!(
+        job_id = %job.id,
+        book = %job.book_slug,
+        mode = %job.mode,
+        stage = %job.stage,
+        pct = format!("{pct:.1}%"),
+        items_done = job.items_done,
+        items_total = job.items_total,
+        articles = ckpt.articles_processed,
+        chunks,
+        tokens = job.tokens_processed,
+        rate = format!("{rate:.1}"),
+        eta_secs = ?eta,
+        "indexing progress"
+    );
 }
 
 fn extract_chunk_batch_parallel(

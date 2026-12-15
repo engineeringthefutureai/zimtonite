@@ -33,7 +33,7 @@ use crate::web::auth::{
     hash_password, resolve_admin_password_hash, verify_csrf_token, verify_password, AdminAuthState,
     SessionInfo, SessionStore,
 };
-use crate::web::backend::{AdminBackend, LibraryBackend, ProviderTestReport};
+use crate::web::backend::{AdminBackend, JobTelemetrySnapshot, LibraryBackend, ProviderTestReport};
 use crate::web::layout::{
     format_bytes, format_int, icon_arrow_left, icon_book, icon_bug, icon_check, icon_info,
     icon_jobs, icon_providers, icon_settings, icon_system, icon_warning, page_shell,
@@ -1133,7 +1133,11 @@ async fn jobs_page<B: AdminBackend + LibraryBackend>(
         div class="stack-xl" {
             h1 class="type-headline-lg" { "Jobs" }
 
-            section class="stack-md" {
+            section id="jobs-active-section" class="stack-md"
+                hx-get=[(!active.is_empty()).then_some("/admin/jobs")]
+                hx-trigger=[(!active.is_empty()).then_some("every 5s")]
+                hx-select=[(!active.is_empty()).then_some("#jobs-active-section")]
+                hx-swap=[(!active.is_empty()).then_some("outerHTML")] {
                 h2 class="type-title-md" { "Running & Paused" }
                 @if active.is_empty() {
                     p class="type-body-md text-muted" { "No indexing jobs are currently running." }
@@ -1226,7 +1230,9 @@ async fn jobs_page<B: AdminBackend + LibraryBackend>(
 }
 
 fn render_active_job_card(job: &JobRecord, csrf_token: &str) -> Html {
-    let pct = progress_percent(job.items_done, job.items_total);
+    let snap = JobTelemetrySnapshot::from_job(job.clone());
+    let pct_str = format!("{:.1}", snap.percent);
+    let bar_pct = progress_percent(job.items_done, job.items_total);
     let stages = [
         (JobStage::Scan, "Scan"),
         (JobStage::KeywordIndex, "Keyword"),
@@ -1249,7 +1255,8 @@ fn render_active_job_card(job: &JobRecord, csrf_token: &str) -> Html {
                         "Indexing · " (&job.book_slug)
                     }
                     p class="type-mono-sm text-muted tabular-nums" {
-                        (job.stage.as_str()) " stage · " (pct) "% · " (job.status.as_str())
+                        (job.mode.as_str()) " · " (job.stage.as_str()) " stage · " (pct_str) "% · " (job.status.as_str())
+                        " · " (format_duration_human(snap.elapsed_secs)) " elapsed"
                     }
                 }
                 div class="cluster" {
@@ -1294,11 +1301,17 @@ fn render_active_job_card(job: &JobRecord, csrf_token: &str) -> Html {
             }
 
             div class="progress" {
-                div class=(bar_cls) style=(format!("width: {pct}%;")) {}
+                div class=(bar_cls) style=(format!("width: {bar_pct}%;")) {}
             }
 
             p class="type-mono-sm text-muted tabular-nums" {
                 (format_int(job.items_done)) " / " (format_int(job.items_total)) " items"
+                @if snap.chunks_processed > 0 {
+                    " · " (format_int(snap.chunks_processed)) " chunks"
+                }
+                @if snap.total_html_articles > 0 {
+                    " · " (format_int(snap.articles_processed)) " / " (format_int(snap.total_html_articles)) " articles"
+                }
             }
         }
     }
@@ -1323,7 +1336,9 @@ async fn job_detail_page<B: AdminBackend + LibraryBackend>(
         Err(err) => return (err.status_code(), err.to_string()).into_response(),
     };
     let log_text = state.backend.get_job_log(id).await.unwrap_or_default();
+    let snap = JobTelemetrySnapshot::from_job(job.clone());
     let pct = progress_percent(job.items_done, job.items_total);
+    let pct_str = format!("{:.1}", snap.percent);
     let stages = [
         (JobStage::Scan, "Scan"),
         (JobStage::KeywordIndex, "Keyword index"),
@@ -1333,6 +1348,7 @@ async fn job_detail_page<B: AdminBackend + LibraryBackend>(
     ];
     let cur_num = job.stage.stage_number();
     let sse_url = format!("/admin/jobs/{}/events", job.id);
+    let api_url = format!("/api/jobs/{}", job.id);
 
     let content = html! {
         div class="stack-xl" {
@@ -1360,9 +1376,12 @@ async fn job_detail_page<B: AdminBackend + LibraryBackend>(
                     div class="cluster" {
                         h1 class="type-headline-md" { "Indexing · " (&job.book_slug) }
                         (render_job_status_badge(job.status))
+                        span class="badge badge-neutral" { (job.mode.as_str()) " mode" }
+                        span class="badge badge-neutral" id="job-conn-status" { "Connecting…" }
                     }
                     p class="type-mono-sm text-muted tabular-nums" {
                         "Job " (job.id) " · Stage: " (job.stage.as_str())
+                        " · Elapsed: " span id="job-elapsed" { (format_duration_human(snap.elapsed_secs)) }
                     }
                 }
                 div class="cluster" {
@@ -1429,9 +1448,9 @@ async fn job_detail_page<B: AdminBackend + LibraryBackend>(
                 }
             }
 
-            section class="card stack-md" id="job-live-panel" data-sse-url=(sse_url) {
+            section class="card stack-md" id="job-live-panel" data-sse-url=(sse_url) data-api-url=(api_url) {
                 div class="split" {
-                    span class="type-display-lg tabular-nums" id="job-pct" { (pct) "%" }
+                    span class="type-display-lg tabular-nums" id="job-pct" { (pct_str) "%" }
                     span class="type-label-md text-muted" id="job-stage-label" { (job.stage.as_str()) " stage" }
                 }
                 div class="progress" {
@@ -1443,6 +1462,10 @@ async fn job_detail_page<B: AdminBackend + LibraryBackend>(
                 p class="type-mono-md text-muted tabular-nums" id="job-progress-meta" {
                     (format_int(job.items_done)) " / " (format_int(job.items_total)) " items"
                 }
+                p class="type-mono-sm text-muted tabular-nums" id="job-sub-meta" {
+                    "Articles: " (format_int(snap.articles_processed)) " / " (format_int(snap.total_html_articles))
+                    " · Chunks: " (format_int(snap.chunks_processed))
+                }
             }
 
             section class="stat-grid" {
@@ -1451,8 +1474,13 @@ async fn job_detail_page<B: AdminBackend + LibraryBackend>(
                     span class="type-mono-md tabular-nums" id="job-rate" { "—" }
                 }
                 article class="stat-card" {
-                    span class="type-label-sm text-muted" { "Tokens sent" }
-                    span class="type-mono-md tabular-nums" id="job-tokens" { (format_int(job.tokens_processed)) }
+                    span class="type-label-sm text-muted" { "Tokens (proc. / est.)" }
+                    span class="type-mono-md tabular-nums" id="job-tokens" {
+                        (format_int(job.tokens_processed))
+                        @if snap.tokens_estimated > 0 {
+                            " / ~" (format_int(snap.tokens_estimated))
+                        }
+                    }
                 }
                 article class="stat-card" {
                     span class="type-label-sm text-muted" { "Spend / est." }
@@ -1488,21 +1516,79 @@ async fn job_detail_page<B: AdminBackend + LibraryBackend>(
                 (Html::from_already_escaped(r#"
                 (function(){
                   var panel = document.getElementById('job-live-panel');
-                  if (!panel || !window.EventSource) return;
-                  var es = new EventSource(panel.getAttribute('data-sse-url'));
-                  es.addEventListener('progress', function(ev) {
-                    try {
-                      var d = JSON.parse(ev.data);
-                      var pct = d.items_total > 0 ? Math.min(100, Math.floor(d.items_done * 100 / d.items_total)) : 0;
-                      document.getElementById('job-pct').textContent = pct + '%';
-                      document.getElementById('job-progress-bar').style.width = pct + '%';
-                      document.getElementById('job-stage-label').textContent = d.stage + ' stage';
-                      document.getElementById('job-progress-meta').textContent = d.items_done + ' / ' + d.items_total + ' items';
-                      document.getElementById('job-rate').textContent = Math.round(d.rate_per_sec) + '/s' + (d.eta_seconds ? ' · ETA ' + d.eta_seconds + 's' : '');
-                      document.getElementById('job-tokens').textContent = String(d.tokens_processed);
-                      document.getElementById('job-errors').textContent = d.retry_count + ' retries · ' + d.error_count + ' failures';
-                    } catch (_) {}
-                  });
+                  if (!panel) return;
+                  var apiUrl = panel.getAttribute('data-api-url');
+                  var sseUrl = panel.getAttribute('data-sse-url');
+                  var connEl = document.getElementById('job-conn-status');
+                  var pollTimer = null;
+
+                  function fmtNum(n) {
+                    return typeof n === 'number' ? n.toLocaleString() : '0';
+                  }
+                  function fmtDur(secs) {
+                    if (secs == null) return '';
+                    var s = Math.max(0, Math.round(secs));
+                    var h = Math.floor(s / 3600);
+                    var m = Math.floor((s % 3600) / 60);
+                    var rem = s % 60;
+                    if (h > 0) return h + 'h ' + m + 'm';
+                    if (m > 0) return m + 'm ' + rem + 's';
+                    return rem + 's';
+                  }
+                  function applySnapshot(d) {
+                    var total = d.items_total || 0;
+                    var done = d.items_done || 0;
+                    var rawPct = typeof d.percent === 'number' ? d.percent : (total > 0 ? (done * 100 / total) : 0);
+                    var clampedPct = Math.min(100, Math.max(0, rawPct));
+                    document.getElementById('job-pct').textContent = clampedPct.toFixed(1) + '%';
+                    document.getElementById('job-progress-bar').style.width = Math.floor(clampedPct) + '%';
+                    document.getElementById('job-stage-label').textContent = d.stage + ' stage';
+                    document.getElementById('job-progress-meta').textContent = fmtNum(done) + ' / ' + fmtNum(total) + ' items';
+                    document.getElementById('job-sub-meta').textContent = 'Articles: ' + fmtNum(d.articles_processed || 0) + ' / ' + fmtNum(d.total_html_articles || 0) + ' · Chunks: ' + fmtNum(d.chunks_processed || 0);
+                    if (typeof d.elapsed_secs === 'number') {
+                      document.getElementById('job-elapsed').textContent = fmtDur(d.elapsed_secs);
+                    }
+                    if (typeof d.rate_per_sec === 'number' && d.rate_per_sec > 0) {
+                      var unit = d.rate_unit || '/s';
+                      var etaTxt = d.eta_seconds ? (' · ETA ' + fmtDur(d.eta_seconds)) : '';
+                      document.getElementById('job-rate').textContent = Math.round(d.rate_per_sec) + ' ' + unit + etaTxt;
+                    }
+                    var tokTxt = fmtNum(d.tokens_processed || 0);
+                    if (d.tokens_estimated > 0) tokTxt += ' / ~' + fmtNum(d.tokens_estimated);
+                    document.getElementById('job-tokens').textContent = tokTxt;
+                    document.getElementById('job-errors').textContent = (d.retry_count || 0) + ' retries · ' + (d.error_count || 0) + ' failures';
+                  }
+                  function pollOnce() {
+                    if (!apiUrl) return;
+                    fetch(apiUrl, { credentials: 'same-origin' })
+                      .then(function(r) { return r.ok ? r.json() : null; })
+                      .then(function(d) { if (d) applySnapshot(d); })
+                      .catch(function() {});
+                  }
+                  function startFallbackPolling() {
+                    if (connEl) connEl.textContent = 'Polling fallback';
+                    if (!pollTimer) {
+                      pollOnce();
+                      pollTimer = setInterval(pollOnce, 5000);
+                    }
+                  }
+                  // Safety refresh every 15s even when SSE is connected so proxy stalls never freeze the UI.
+                  setInterval(pollOnce, 15000);
+                  if (window.EventSource && sseUrl) {
+                    var es = new EventSource(sseUrl);
+                    es.onopen = function() {
+                      if (connEl) connEl.textContent = 'Live (SSE)';
+                      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+                    };
+                    es.addEventListener('progress', function(ev) {
+                      try { applySnapshot(JSON.parse(ev.data)); } catch (_) {}
+                    });
+                    es.onerror = function() {
+                      startFallbackPolling();
+                    };
+                  } else {
+                    startFallbackPolling();
+                  }
                 })();
                 "#.to_string()))
             }
@@ -1534,24 +1620,34 @@ async fn job_events_sse<B: AdminBackend + LibraryBackend>(
     }
 
     let initial = match state.backend.get_job(id).await {
-        Ok(Some(job)) => Some(JobProgressEvent {
-            job_id: job.id,
-            book_id: job.book_id,
-            book_slug: job.book_slug,
-            mode: job.mode,
-            stage: job.stage,
-            status: job.status,
-            items_done: job.items_done,
-            items_total: job.items_total,
-            rate_per_sec: 0.0,
-            eta_seconds: None,
-            tokens_processed: job.tokens_processed,
-            spend_usd: job.spend_usd,
-            error_count: job.error_count,
-            retry_count: job.retry_count,
-            message: job.last_error,
-            timestamp: job.updated_at,
-        }),
+        Ok(Some(job)) => {
+            let snap = JobTelemetrySnapshot::from_job(job);
+            Some(JobProgressEvent {
+                job_id: snap.job.id,
+                book_id: snap.job.book_id,
+                book_slug: snap.job.book_slug,
+                mode: snap.job.mode,
+                stage: snap.job.stage,
+                status: snap.job.status,
+                items_done: snap.job.items_done,
+                items_total: snap.job.items_total,
+                rate_per_sec: 0.0,
+                eta_seconds: None,
+                tokens_processed: snap.job.tokens_processed,
+                spend_usd: snap.job.spend_usd,
+                error_count: snap.job.error_count,
+                retry_count: snap.job.retry_count,
+                articles_processed: snap.articles_processed,
+                total_html_articles: snap.total_html_articles,
+                indexed_articles: snap.indexed_articles,
+                chunks_processed: snap.chunks_processed,
+                tokens_estimated: snap.tokens_estimated,
+                elapsed_secs: snap.elapsed_secs,
+                rate_unit: snap.rate_unit,
+                message: snap.job.last_error,
+                timestamp: snap.job.updated_at,
+            })
+        }
         Ok(None) => return (StatusCode::NOT_FOUND, "job not found").into_response(),
         Err(err) => return (err.status_code(), err.to_string()).into_response(),
     };
@@ -1578,9 +1674,14 @@ async fn job_events_sse<B: AdminBackend + LibraryBackend>(
         Box<dyn Stream<Item = std::result::Result<Event, Infallible>> + Send>,
     > = Box::pin(init_stream.chain(live));
 
-    Sse::new(combined)
+    let mut resp = Sse::new(combined)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
-        .into_response()
+        .into_response();
+    resp.headers_mut().insert(
+        header::HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    resp
 }
 
 async fn job_log_download<B: AdminBackend + LibraryBackend>(
@@ -1673,6 +1774,19 @@ fn progress_percent(done: u64, total: u64) -> u64 {
         0
     } else {
         ((done.saturating_mul(100)) / total).min(100)
+    }
+}
+
+fn format_duration_human(secs: u64) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h}h {m}m")
+    } else if m > 0 {
+        format!("{m}m {s}s")
+    } else {
+        format!("{s}s")
     }
 }
 
@@ -3061,5 +3175,115 @@ mod tests {
         let html = std::str::from_utf8(&bytes).expect("utf8");
         assert!(html.contains("Online URL: http://online-svc:11434/v1"));
         assert!(html.contains("Batch indexing URLs: http://gpu1:11434/v1, http://gpu2:11434/v1"));
+    }
+
+    #[tokio::test]
+    async fn api_job_detail_metrics_and_sse_headers_work() {
+        let cfg = Config::with_data_dir(".").expect("cfg");
+        let hash = hash_password("secret-pw").expect("hash");
+        let backend = Arc::new(MockAdminBackend::new(Some(hash)));
+        let job_id = Uuid::new_v4();
+        backend.jobs.lock().await.push(JobRecord {
+            id: job_id,
+            book_id: 1,
+            book_slug: "wiki_en".to_string(),
+            mode: JobMode::KeywordOnly,
+            provider_id: None,
+            stage: JobStage::KeywordIndex,
+            status: JobStatus::Running,
+            items_done: 181_000,
+            items_total: 30_000_000,
+            tokens_processed: 4_500_000,
+            estimated_cost_usd: 0.0,
+            spend_usd: 0.0,
+            error_count: 0,
+            retry_count: 0,
+            last_error: None,
+            checkpoint: Some(
+                serde_json::json!({
+                    "articles_processed": 95_000,
+                    "total_html_articles": 7_100_000,
+                    "indexed_articles": 94_000,
+                    "chunks_spooled": 612_000,
+                    "tokens_estimated": 200_000_000
+                })
+                .to_string(),
+            ),
+            created_at: chrono::Utc::now() - chrono::Duration::seconds(120),
+            updated_at: chrono::Utc::now(),
+            completed_at: None,
+        });
+
+        let sessions = Arc::new(SessionStore::default());
+        let (sid, _csrf) = sessions.create_session().await;
+        let metrics = WebMetrics::new();
+        let app = axum::Router::new()
+            .merge(crate::web::api::router(backend.clone(), metrics.clone()))
+            .merge(crate::web::metrics::router(
+                backend.clone(),
+                metrics.clone(),
+            ))
+            .merge(router(cfg, backend, sessions, metrics));
+
+        let api_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/jobs/{job_id}"))
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(api_res.status(), StatusCode::OK);
+        let api_bytes = axum::body::to_bytes(api_res.into_body(), usize::MAX)
+            .await
+            .expect("bytes");
+        let json: serde_json::Value = serde_json::from_slice(&api_bytes).expect("json");
+        assert_eq!(json["book_slug"], "wiki_en");
+        assert_eq!(json["mode"], "keyword_only");
+        assert_eq!(json["chunks_processed"], 612_000);
+        assert_eq!(json["articles_processed"], 95_000);
+
+        let metrics_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(metrics_res.status(), StatusCode::OK);
+        let metrics_text = String::from_utf8(
+            axum::body::to_bytes(metrics_res.into_body(), usize::MAX)
+                .await
+                .expect("bytes")
+                .to_vec(),
+        )
+        .expect("utf8");
+        assert!(metrics_text.contains("zimtonite_job_items_done"));
+        assert!(metrics_text.contains("zimtonite_job_chunks_processed"));
+        assert!(metrics_text.contains("book=\"wiki_en\""));
+
+        let sse_res = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/admin/jobs/{job_id}/events"))
+                    .header(header::COOKIE, format!("{SESSION_COOKIE_NAME}={sid}"))
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(sse_res.status(), StatusCode::OK);
+        assert_eq!(
+            sse_res
+                .headers()
+                .get("x-accel-buffering")
+                .and_then(|v| v.to_str().ok()),
+            Some("no")
+        );
     }
 }

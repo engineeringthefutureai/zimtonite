@@ -1,5 +1,7 @@
 //! Prometheus `/metrics` registry and HTTP request/search/job telemetry.
 
+use std::sync::Arc;
+
 use axum::{
     extract::State,
     http::{header, HeaderValue, StatusCode},
@@ -8,8 +10,12 @@ use axum::{
     Router,
 };
 use prometheus::{
-    Encoder, HistogramOpts, HistogramVec, IntCounterVec, IntGauge, Opts, Registry, TextEncoder,
+    Encoder, HistogramOpts, HistogramVec, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry,
+    TextEncoder,
 };
+
+use crate::types::JobStatus;
+use crate::web::backend::{AdminBackend, JobTelemetrySnapshot};
 
 /// Per-router Prometheus metric registry for Zimtonite web, search, and indexing telemetry.
 #[derive(Clone)]
@@ -20,6 +26,10 @@ pub struct WebMetrics {
     pub search_duration_seconds: HistogramVec,
     pub jobs_active: IntGauge,
     pub embedding_errors_total: IntCounterVec,
+    pub job_items_done: IntGaugeVec,
+    pub job_items_total: IntGaugeVec,
+    pub job_chunks_processed: IntGaugeVec,
+    pub job_tokens_processed: IntGaugeVec,
 }
 
 impl Default for WebMetrics {
@@ -75,11 +85,51 @@ impl WebMetrics {
         )
         .unwrap_or_else(|_| unreachable!("static metric definition is valid"));
 
+        let job_items_done = IntGaugeVec::new(
+            Opts::new(
+                "zimtonite_job_items_done",
+                "Completed items in the active indexing stage per book and mode",
+            ),
+            &["book", "stage", "mode"],
+        )
+        .unwrap_or_else(|_| unreachable!("static metric definition is valid"));
+
+        let job_items_total = IntGaugeVec::new(
+            Opts::new(
+                "zimtonite_job_items_total",
+                "Total items in the active indexing stage per book and mode",
+            ),
+            &["book", "stage", "mode"],
+        )
+        .unwrap_or_else(|_| unreachable!("static metric definition is valid"));
+
+        let job_chunks_processed = IntGaugeVec::new(
+            Opts::new(
+                "zimtonite_job_chunks_processed",
+                "Chunks processed or spooled so far per book and mode",
+            ),
+            &["book", "stage", "mode"],
+        )
+        .unwrap_or_else(|_| unreachable!("static metric definition is valid"));
+
+        let job_tokens_processed = IntGaugeVec::new(
+            Opts::new(
+                "zimtonite_job_tokens_processed",
+                "Tokens processed so far per book and mode",
+            ),
+            &["book", "stage", "mode"],
+        )
+        .unwrap_or_else(|_| unreachable!("static metric definition is valid"));
+
         let _ = registry.register(Box::new(http_requests_total.clone()));
         let _ = registry.register(Box::new(search_queries_total.clone()));
         let _ = registry.register(Box::new(search_duration_seconds.clone()));
         let _ = registry.register(Box::new(jobs_active.clone()));
         let _ = registry.register(Box::new(embedding_errors_total.clone()));
+        let _ = registry.register(Box::new(job_items_done.clone()));
+        let _ = registry.register(Box::new(job_items_total.clone()));
+        let _ = registry.register(Box::new(job_chunks_processed.clone()));
+        let _ = registry.register(Box::new(job_tokens_processed.clone()));
 
         Self {
             registry,
@@ -88,6 +138,10 @@ impl WebMetrics {
             search_duration_seconds,
             jobs_active,
             embedding_errors_total,
+            job_items_done,
+            job_items_total,
+            job_chunks_processed,
+            job_tokens_processed,
         }
     }
 
@@ -104,20 +158,80 @@ impl WebMetrics {
     }
 }
 
-/// Builds the `/metrics` router.
-pub fn router(metrics: WebMetrics) -> Router {
-    Router::new()
-        .route("/metrics", get(serve_metrics))
-        .with_state(metrics)
+struct MetricsState<B> {
+    backend: Arc<B>,
+    metrics: WebMetrics,
 }
 
-async fn serve_metrics(State(metrics): State<WebMetrics>) -> Response {
-    metrics
+impl<B> Clone for MetricsState<B> {
+    fn clone(&self) -> Self {
+        Self {
+            backend: self.backend.clone(),
+            metrics: self.metrics.clone(),
+        }
+    }
+}
+
+/// Builds the `/metrics` router, refreshing active job gauges on each scrape.
+pub fn router<B: AdminBackend + 'static>(backend: Arc<B>, metrics: WebMetrics) -> Router {
+    let state = MetricsState { backend, metrics };
+    Router::new()
+        .route("/metrics", get(serve_metrics::<B>))
+        .with_state(state)
+}
+
+async fn serve_metrics<B: AdminBackend>(State(state): State<MetricsState<B>>) -> Response {
+    state
+        .metrics
         .http_requests_total
         .with_label_values(&["/metrics", "200"])
         .inc();
 
-    match metrics.gather_text() {
+    if let Ok(jobs) = state.backend.list_jobs().await {
+        state.metrics.job_items_done.reset();
+        state.metrics.job_items_total.reset();
+        state.metrics.job_chunks_processed.reset();
+        state.metrics.job_tokens_processed.reset();
+
+        let mut active_count = 0_i64;
+        for job in jobs {
+            if matches!(
+                job.status,
+                JobStatus::Running | JobStatus::Paused | JobStatus::Queued
+            ) {
+                active_count += 1;
+                let snap = JobTelemetrySnapshot::from_job(job);
+                let labels = [
+                    snap.job.book_slug.as_str(),
+                    snap.job.stage.as_str(),
+                    snap.job.mode.as_str(),
+                ];
+                state
+                    .metrics
+                    .job_items_done
+                    .with_label_values(&labels)
+                    .set(i64::try_from(snap.job.items_done).unwrap_or(i64::MAX));
+                state
+                    .metrics
+                    .job_items_total
+                    .with_label_values(&labels)
+                    .set(i64::try_from(snap.job.items_total).unwrap_or(i64::MAX));
+                state
+                    .metrics
+                    .job_chunks_processed
+                    .with_label_values(&labels)
+                    .set(i64::try_from(snap.chunks_processed).unwrap_or(i64::MAX));
+                state
+                    .metrics
+                    .job_tokens_processed
+                    .with_label_values(&labels)
+                    .set(i64::try_from(snap.job.tokens_processed).unwrap_or(i64::MAX));
+            }
+        }
+        state.metrics.jobs_active.set(active_count);
+    }
+
+    match state.metrics.gather_text() {
         Ok(text) => {
             let mut resp = (StatusCode::OK, text).into_response();
             resp.headers_mut().insert(

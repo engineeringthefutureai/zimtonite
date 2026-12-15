@@ -40,7 +40,13 @@ async fn run() -> Result<()> {
 }
 
 fn init_tracing() {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let base = std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string());
+    let spec = if base.contains("tantivy") {
+        base
+    } else {
+        format!("{base},tantivy=warn")
+    };
+    let filter = EnvFilter::try_new(spec).unwrap_or_else(|_| EnvFilter::new("info,tantivy=warn"));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)

@@ -674,7 +674,7 @@ pub struct JobProgressEvent {
     pub rate_per_sec: f64,
     /// Estimated remaining seconds for the active stage.
     pub eta_seconds: Option<u64>,
-    /// Total tokens embedded so far.
+    /// Total tokens embedded or indexed so far.
     pub tokens_processed: u64,
     /// Spend accrued so far in USD.
     pub spend_usd: f64,
@@ -682,6 +682,27 @@ pub struct JobProgressEvent {
     pub error_count: u64,
     /// Cumulative retry count.
     pub retry_count: u64,
+    /// HTML articles processed so far.
+    #[serde(default)]
+    pub articles_processed: u64,
+    /// Total HTML articles discovered in Stage 1.
+    #[serde(default)]
+    pub total_html_articles: u64,
+    /// Non-empty content articles indexed so far.
+    #[serde(default)]
+    pub indexed_articles: u64,
+    /// Total chunks spooled or embedded so far.
+    #[serde(default)]
+    pub chunks_processed: u64,
+    /// Total estimated tokens from Stage 1 scan.
+    #[serde(default)]
+    pub tokens_estimated: u64,
+    /// Job wall-clock seconds elapsed since creation.
+    #[serde(default)]
+    pub elapsed_secs: u64,
+    /// Unit suffix for `rate_per_sec` (e.g. `"articles/s"`).
+    #[serde(default)]
+    pub rate_unit: String,
     /// Optional human-readable status or warning message.
     pub message: Option<String>,
     /// Event timestamp.

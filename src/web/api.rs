@@ -3,16 +3,17 @@
 use std::sync::Arc;
 
 use axum::{
-    extract::{Query, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::get,
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::types::{JobStatus, SearchMode, SearchQuery, SearchResponse};
-use crate::web::backend::{AdminBackend, LibraryBackend};
+use crate::web::backend::{AdminBackend, JobTelemetrySnapshot, LibraryBackend};
 use crate::web::metrics::WebMetrics;
 
 #[derive(Debug, Default, Deserialize)]
@@ -56,6 +57,7 @@ where
         .route("/api/books", get(api_books::<B>))
         .route("/api/search", get(api_search::<B>))
         .route("/api/jobs", get(api_jobs::<B>))
+        .route("/api/jobs/{id}", get(api_job_detail::<B>))
         .route("/api/health", get(api_health::<B>))
         .with_state(state)
 }
@@ -125,6 +127,19 @@ async fn api_search<B: LibraryBackend + AdminBackend>(
 async fn api_jobs<B: LibraryBackend + AdminBackend>(State(state): State<ApiState<B>>) -> Response {
     match state.backend.list_jobs().await {
         Ok(jobs) => (StatusCode::OK, Json(jobs)).into_response(),
+        Err(err) => (err.status_code(), err.to_string()).into_response(),
+    }
+}
+
+async fn api_job_detail<B: LibraryBackend + AdminBackend>(
+    State(state): State<ApiState<B>>,
+    Path(id): Path<Uuid>,
+) -> Response {
+    match state.backend.get_job(id).await {
+        Ok(Some(job)) => {
+            (StatusCode::OK, Json(JobTelemetrySnapshot::from_job(job))).into_response()
+        }
+        Ok(None) => (StatusCode::NOT_FOUND, "job not found").into_response(),
         Err(err) => (err.status_code(), err.to_string()).into_response(),
     }
 }

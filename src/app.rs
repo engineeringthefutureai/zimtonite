@@ -946,8 +946,19 @@ impl AppRuntime {
         let mut rx = runner.subscribe();
         let tx = self.job_events_tx.clone();
         tokio::spawn(async move {
-            while let Ok(ev) = rx.recv().await {
-                let _ = tx.send(ev);
+            loop {
+                match rx.recv().await {
+                    Ok(ev) => {
+                        let _ = tx.send(ev);
+                    }
+                    Err(broadcast::error::RecvError::Lagged(dropped)) => {
+                        tracing::warn!(
+                            dropped,
+                            "job progress relay lagged behind runner; continuing"
+                        );
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
             }
         });
     }
@@ -2460,6 +2471,13 @@ async fn download_zim_to_dir(
                 spend_usd: 0.0,
                 error_count: job.error_count,
                 retry_count: job.retry_count,
+                articles_processed: 0,
+                total_html_articles: 0,
+                indexed_articles: 0,
+                chunks_processed: 0,
+                tokens_estimated: 0,
+                elapsed_secs: 0,
+                rate_unit: "bytes/s".to_string(),
                 message: Some("downloading ZIM archive".to_string()),
                 timestamp: Utc::now(),
             });

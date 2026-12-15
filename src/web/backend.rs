@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use crate::embed::ProviderTestResult;
 use crate::error::{Result, ZimtoniteError};
+use crate::index::JobCheckpoint;
 use crate::mcp::{McpBackend, McpReadResult};
 use crate::types::{
     BookRecord, ExtractedChunk, JobMode, JobProgressEvent, JobRecord, ProviderConfig, SearchHit,
@@ -222,6 +223,79 @@ pub struct ProviderTestReport {
     pub online: std::result::Result<ProviderTestResult, String>,
     /// Probe results for any configured `batch_urls`.
     pub batch_endpoints: Vec<BatchEndpointProbe>,
+}
+
+/// Enriched job telemetry snapshot returned by `/api/jobs/{id}` and SSE fallbacks.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobTelemetrySnapshot {
+    /// Underlying durable job record.
+    #[serde(flatten)]
+    pub job: JobRecord,
+    /// HTML articles processed so far.
+    pub articles_processed: u64,
+    /// Total HTML articles discovered during Scan.
+    pub total_html_articles: u64,
+    /// Non-empty content articles indexed so far.
+    pub indexed_articles: u64,
+    /// Total chunks processed/spooled/embedded so far.
+    pub chunks_processed: u64,
+    /// Estimated total tokens from Stage 1 Scan.
+    pub tokens_estimated: u64,
+    /// Elapsed wall-clock seconds since job creation.
+    pub elapsed_secs: u64,
+    /// Completion percentage in the active stage (`0.0..=100.0`).
+    pub percent: f64,
+    /// Unit suffix for throughput rate display.
+    pub rate_unit: String,
+}
+
+impl JobTelemetrySnapshot {
+    /// Builds a [`JobTelemetrySnapshot`] by decoding structured counters from `job.checkpoint`.
+    pub fn from_job(job: JobRecord) -> Self {
+        let ckpt: JobCheckpoint = job
+            .checkpoint
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_default();
+
+        let chunks_processed = match job.stage {
+            crate::types::JobStage::KeywordIndex => ckpt.chunks_spooled,
+            crate::types::JobStage::Embed => ckpt.chunks_embedded,
+            crate::types::JobStage::VectorIndex | crate::types::JobStage::VerifyActivate => {
+                ckpt.chunks_embedded.max(ckpt.chunks_spooled)
+            }
+            crate::types::JobStage::Scan => 0,
+        };
+        let end_ts = job.completed_at.unwrap_or_else(Utc::now);
+        let elapsed_secs =
+            u64::try_from((end_ts - job.created_at).num_seconds().max(0)).unwrap_or(0);
+        let percent = if job.items_total == 0 {
+            0.0
+        } else {
+            ((job.items_done as f64 / job.items_total as f64) * 100.0).clamp(0.0, 100.0)
+        };
+        let rate_unit = match job.stage {
+            crate::types::JobStage::Scan => "entries/s",
+            crate::types::JobStage::KeywordIndex => "articles/s",
+            crate::types::JobStage::Embed if job.mode == JobMode::SemanticOnly => "chunks/s",
+            crate::types::JobStage::Embed => "chunks/s",
+            crate::types::JobStage::VectorIndex => "vectors/s",
+            crate::types::JobStage::VerifyActivate => "steps/s",
+        }
+        .to_string();
+
+        Self {
+            articles_processed: ckpt.articles_processed,
+            total_html_articles: ckpt.total_html_articles,
+            indexed_articles: ckpt.indexed_articles,
+            chunks_processed,
+            tokens_estimated: ckpt.tokens_estimated,
+            elapsed_secs,
+            percent,
+            rate_unit,
+            job,
+        }
+    }
 }
 
 /// Backend operations needed for Admin UI, auth persistence, jobs SSE, and `/api/*`.
