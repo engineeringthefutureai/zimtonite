@@ -535,6 +535,7 @@ def cmd_run(args) -> int:
                 raise
             pid = st.get("pid")
         log(f"worker started (pid {pid}); pipelining {len(todo)} shards, {args.ahead} ahead")
+        floor_hit = False
         liveness = Liveness(args.stale_secs, grace_secs=max(args.stale_secs, 300.0))
 
         # 3. Pipeline: upload ahead, poll, download, verify.
@@ -616,11 +617,18 @@ def cmd_run(args) -> int:
                 rate = rate_now or rate
                 if balance_known and bal is not None:
                     spent = balance0 - bal
+                    # Other lanes spend from the same balance: honour the floor live.
+                    if bal < args.min_balance and not stop_requested:
+                        log(f"balance {bal:.1f} fell below --min-balance {args.min_balance}; "
+                            "finishing current shard")
+                        floor_hit = True
                 last_usage = now
             if not balance_known or spent <= 0:
                 spent = (now - provisioned) / 3600 * (rate or args.assume_rate)
-            if spent >= args.max_units and not stop_requested:
-                log(f"compute-unit cap reached ({spent:.1f} >= {args.max_units}); finishing current shard")
+            if (spent >= args.max_units or floor_hit) and not stop_requested:
+                if not floor_hit:
+                    log(f"compute-unit cap reached ({spent:.1f} >= {args.max_units}); "
+                        "finishing current shard")
                 with tempfile.NamedTemporaryFile("w", suffix=".stop", delete=False) as fh:
                     pass
                 try:
