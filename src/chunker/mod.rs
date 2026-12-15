@@ -13,7 +13,8 @@ use crate::zim::{DirEntryLocation, ZimArchive};
 
 pub use html::{
     estimate_tokens, extract_meta_refresh_target, is_disambiguation_page, is_non_article_namespace,
-    is_redirect_stub, MAX_CHUNK_TOKENS, MAX_TABLE_ROWS, MIN_SECTION_TOKENS,
+    is_redirect_stub, MAX_CHUNK_TOKENS, MAX_SINGLE_BLOCK_TOLERANCE_TOKENS, MAX_TABLE_ROWS,
+    MIN_SECTION_TOKENS,
 };
 pub use markdown::{
     sanitize_article_markdown, sanitize_sections_for_chunks, truncate_markdown_to_tokens,
@@ -671,5 +672,51 @@ mod tests {
         assert_eq!(a1.len(), 1);
         assert_eq!(a1[0].pointer.chunk_id, a2[0].pointer.chunk_id);
         assert_ne!(a1[0].pointer.chunk_id, b1[0].pointer.chunk_id);
+    }
+
+    #[test]
+    fn test_splits_oversized_lists_paragraphs_and_unbroken_tokens() {
+        // 1. Within 10% tolerance (820 tokens vs 800/880), a single paragraph remains 1 chunk.
+        let tol_p = vec!["ab"; 615].join(" ");
+        let tol_chunks = chunk_article(1, 200, "Tolerance", &format!("<p>{tol_p}</p>")).unwrap();
+        assert_eq!(tol_chunks.len(), 1);
+        assert!(usize::from(tol_chunks[0].pointer.tokens) > MAX_CHUNK_TOKENS);
+        assert!(usize::from(tol_chunks[0].pointer.tokens) <= MAX_SINGLE_BLOCK_TOLERANCE_TOKENS);
+
+        // 2. Oversized <ul> list splits cleanly into <= 880-token chunks and re-extracts.
+        let mut items = String::new();
+        for i in 0..240 {
+            items.push_str(&format!(
+                "<li>Entry number {i} describing a detailed historical event with enough text to add bulk.</li>"
+            ));
+        }
+        let list_html = format!("<html><body><ul>{items}</ul></body></html>");
+        let list_chunks = chunk_article(1, 201, "Big List", &list_html).unwrap();
+        assert!(list_chunks.len() >= 4, "got {} chunks", list_chunks.len());
+        for c in &list_chunks {
+            assert!(
+                usize::from(c.pointer.tokens) <= MAX_SINGLE_BLOCK_TOLERANCE_TOKENS,
+                "list chunk exceeded tolerance: {}",
+                c.pointer.tokens
+            );
+            let re = reextract_chunk(&c.pointer, "Big List", &list_html).unwrap();
+            assert_eq!(re, *c);
+        }
+
+        // 3. Oversized prose paragraph and unbroken 6000-char token split deterministically.
+        let big_p = long_paragraph("proseword", 1500);
+        let giant_token = "X".repeat(6000);
+        let p_html = format!("<html><body><p>{big_p}</p><p>{giant_token}</p></body></html>");
+        let p_chunks = chunk_article(1, 202, "Huge Prose", &p_html).unwrap();
+        assert!(p_chunks.len() >= 4, "got {} chunks", p_chunks.len());
+        for c in &p_chunks {
+            assert!(
+                usize::from(c.pointer.tokens) <= MAX_SINGLE_BLOCK_TOLERANCE_TOKENS,
+                "prose chunk exceeded tolerance: {}",
+                c.pointer.tokens
+            );
+            let re = reextract_chunk(&c.pointer, "Huge Prose", &p_html).unwrap();
+            assert_eq!(re, *c);
+        }
     }
 }

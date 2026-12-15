@@ -102,7 +102,7 @@ The unit of retrieval is a section, packed to 300–500 tokens at paragraph boun
 | `text_hash` | u64 | Detects unchanged chunks when a new snapshot arrives |
 
 - **Re-extraction.** Showing a result decompresses the entry (usually already cached), re-parses that section and takes the paragraph range. Titles, breadcrumbs and anchors come from the ZIM in the same step.
-- **Determinism.** The same chunker version (`CURRENT_CHUNKER_VERSION = 2`) produces the same paragraphs and `zim_uuid`-derived portable `chunk_id`s regardless of destination SQLite `books.id`. Each index records its chunker version, and a version change forces a reindex.
+- **Determinism.** The same chunker version (`CURRENT_CHUNKER_VERSION = 3`) produces the same paragraphs and `zim_uuid`-derived portable `chunk_id`s regardless of destination SQLite `books.id`. Each index records its chunker version, and a version change forces a reindex.
 - **Tantivy holds no text.** Chunk text is indexed for BM25 but not stored. Only the pointer fields are stored.
 
 ## Embedding providers

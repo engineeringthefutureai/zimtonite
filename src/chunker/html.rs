@@ -7,10 +7,13 @@ use scraper::{ElementRef, Html, Node, Selector};
 use crate::types::ChunkKind;
 
 /// Maximum tokens per narrative chunk before splitting at paragraph boundaries.
-pub const MAX_CHUNK_TOKENS: usize = 500;
+pub const MAX_CHUNK_TOKENS: usize = 800;
+
+/// Tolerance limit (+10%) for a single oversized paragraph, list, or row before splitting.
+pub const MAX_SINGLE_BLOCK_TOLERANCE_TOKENS: usize = MAX_CHUNK_TOKENS + MAX_CHUNK_TOKENS / 10;
 
 /// Minimum tokens for a body section before merging forward into the next sibling section.
-pub const MIN_SECTION_TOKENS: usize = 100;
+pub const MIN_SECTION_TOKENS: usize = 250;
 
 /// Returns `true` for MediaWiki/ZIM utility, maintenance, and category namespaces
 /// (while preserving `Portal:` pages and regular article titles containing colons).
@@ -354,11 +357,10 @@ impl DomSectionWalker {
     }
 
     fn push_narrative_paragraph(&mut self, text: String) {
-        if text.is_empty() {
-            return;
-        }
+        let pieces =
+            split_oversized_block(&text, MAX_CHUNK_TOKENS, MAX_SINGLE_BLOCK_TOLERANCE_TOKENS);
         if let Some(sec) = self.current_narrative.as_mut() {
-            sec.paragraphs.push(text);
+            sec.paragraphs.extend(pieces);
         }
     }
 
@@ -789,6 +791,174 @@ pub(crate) fn is_layout_or_nav_table(el: ElementRef<'_>) -> bool {
     )
 }
 
+/// Deterministically splits any single block (list, paragraph, infobox line, or table row)
+/// whose estimated tokens exceed `tolerance_tokens` into pieces targeting `<= max_tokens`.
+pub(crate) fn split_oversized_block(
+    text: &str,
+    max_tokens: usize,
+    tolerance_tokens: usize,
+) -> Vec<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let cap_tokens = max_tokens.max(16);
+    if usize::from(estimate_tokens(trimmed)) <= tolerance_tokens.max(cap_tokens) {
+        return vec![trimmed.to_string()];
+    }
+
+    if trimmed.contains('\n') {
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        for raw_line in trimmed.split('\n') {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if usize::from(estimate_tokens(line)) > cap_tokens {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+                out.extend(split_single_line_sentences(line, cap_tokens));
+                continue;
+            }
+            let cand = if cur.is_empty() {
+                line.to_string()
+            } else {
+                format!("{cur}\n{line}")
+            };
+            if usize::from(estimate_tokens(&cand)) <= cap_tokens {
+                cur = cand;
+            } else {
+                out.push(std::mem::take(&mut cur));
+                cur = line.to_string();
+            }
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    split_single_line_sentences(trimmed, cap_tokens)
+}
+
+fn split_single_line_sentences(line: &str, max_tokens: usize) -> Vec<String> {
+    if usize::from(estimate_tokens(line)) <= max_tokens {
+        return vec![line.to_string()];
+    }
+
+    let mut sentences = Vec::new();
+    let mut start = 0usize;
+    let mut chars = line.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        if matches!(ch, '.' | '?' | '!') {
+            if let Some(&(next_idx, next_ch)) = chars.peek() {
+                if next_ch.is_whitespace() {
+                    let end = next_idx;
+                    let part = line[start..end].trim();
+                    if !part.is_empty() {
+                        sentences.push(part);
+                    }
+                    start = end;
+                } else {
+                    let _ = idx;
+                }
+            }
+        }
+    }
+    let tail = line[start..].trim();
+    if !tail.is_empty() {
+        sentences.push(tail);
+    }
+
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for sent in sentences {
+        if usize::from(estimate_tokens(sent)) > max_tokens {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            out.extend(split_sentence_words(sent, max_tokens));
+            continue;
+        }
+        let cand = if cur.is_empty() {
+            sent.to_string()
+        } else {
+            format!("{cur} {sent}")
+        };
+        if usize::from(estimate_tokens(&cand)) <= max_tokens {
+            cur = cand;
+        } else {
+            out.push(std::mem::take(&mut cur));
+            cur = sent.to_string();
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn split_sentence_words(sentence: &str, max_tokens: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for word in sentence.split_whitespace() {
+        if usize::from(estimate_tokens(word)) > max_tokens {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            out.extend(split_long_token(word, max_tokens));
+            continue;
+        }
+        let cand = if cur.is_empty() {
+            word.to_string()
+        } else {
+            format!("{cur} {word}")
+        };
+        if usize::from(estimate_tokens(&cand)) <= max_tokens {
+            cur = cand;
+        } else {
+            out.push(std::mem::take(&mut cur));
+            cur = word.to_string();
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn split_long_token(word: &str, max_tokens: usize) -> Vec<String> {
+    let max_chars = (max_tokens.saturating_mul(3)).max(16);
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut count = 0usize;
+    for (idx, ch) in word.char_indices() {
+        if count >= max_chars {
+            out.push(word[start..idx].to_string());
+            start = idx;
+            count = 0;
+        }
+        let _ = ch;
+        count += 1;
+    }
+    if start < word.len() {
+        out.push(word[start..].to_string());
+    }
+    out
+}
+
+fn push_split_block(lines: &mut Vec<String>, raw: &str) {
+    lines.extend(split_oversized_block(
+        raw,
+        MAX_CHUNK_TOKENS,
+        MAX_SINGLE_BLOCK_TOLERANCE_TOKENS,
+    ));
+}
+
 pub(crate) fn extract_infobox_section(
     article_title: &str,
     table: ElementRef<'_>,
@@ -841,9 +1011,9 @@ pub(crate) fn extract_infobox_section(
             if infobox_title.is_empty() && has_class(cell, "infobox-above") {
                 infobox_title = text;
             } else if has_class(cell, "infobox-header") {
-                lines.push(format!("[{text}]"));
+                push_split_block(&mut lines, &format!("[{text}]"));
             } else if has_any_class(cell, &["infobox-subheader", "infobox-full-data"]) {
-                lines.push(text);
+                push_split_block(&mut lines, &text);
             }
             continue;
         }
@@ -862,7 +1032,7 @@ pub(crate) fn extract_infobox_section(
                 .collect::<Vec<_>>()
                 .join("; ");
             if !key.is_empty() && !value.is_empty() {
-                lines.push(format!("{key}: {value}"));
+                push_split_block(&mut lines, &format!("{key}: {value}"));
             }
         }
     }
@@ -921,7 +1091,7 @@ fn extract_data_table_section(
         if let Some(cap) = table.select(cap_sel).next() {
             let cap_text = clean_cell_text(cap);
             if !cap_text.is_empty() {
-                lines.push(cap_text);
+                push_split_block(&mut lines, &cap_text);
             }
         }
     }
@@ -935,7 +1105,7 @@ fn extract_data_table_section(
             .filter(|s| !s.is_empty())
             .collect();
         if !cells.is_empty() {
-            lines.push(cells.join(" | "));
+            push_split_block(&mut lines, &cells.join(" | "));
         }
     }
 

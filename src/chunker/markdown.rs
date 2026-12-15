@@ -14,7 +14,8 @@ use crate::chunker::html::{
     extract_heading_anchor, extract_infobox_section, extract_meta_refresh_target_doc,
     find_content_root, is_disambiguation_page, is_dropped_section_title, is_infobox_table,
     is_layout_or_nav_table, nearest_ancestor_table, normalize_whitespace, should_skip_element,
-    MAX_TABLE_ROWS, MIN_SECTION_TOKENS,
+    split_oversized_block, MAX_CHUNK_TOKENS, MAX_SINGLE_BLOCK_TOLERANCE_TOKENS, MAX_TABLE_ROWS,
+    MIN_SECTION_TOKENS,
 };
 use crate::types::ChunkKind;
 
@@ -442,13 +443,32 @@ impl AlignedChunkWalker {
     }
 
     fn push_pair(&mut self, plain: String, md: String) {
-        if plain.is_empty() {
+        let plain_parts =
+            split_oversized_block(&plain, MAX_CHUNK_TOKENS, MAX_SINGLE_BLOCK_TOLERANCE_TOKENS);
+        if plain_parts.is_empty() {
             return;
         }
-        let formatted = if md.is_empty() { plain.clone() } else { md };
-        if let Some(sec) = self.current_narrative.as_mut() {
-            sec.plain_paragraphs.push(plain);
+        let Some(sec) = self.current_narrative.as_mut() else {
+            return;
+        };
+        if plain_parts.len() == 1 {
+            let formatted = if md.is_empty() {
+                plain_parts[0].clone()
+            } else {
+                md
+            };
+            sec.plain_paragraphs.extend(plain_parts);
             sec.md_paragraphs.push(formatted);
+            return;
+        }
+        let md_parts =
+            split_oversized_block(&md, MAX_CHUNK_TOKENS, MAX_SINGLE_BLOCK_TOLERANCE_TOKENS);
+        if md_parts.len() == plain_parts.len() {
+            sec.plain_paragraphs.extend(plain_parts);
+            sec.md_paragraphs.extend(md_parts);
+        } else {
+            sec.md_paragraphs.extend(plain_parts.iter().cloned());
+            sec.plain_paragraphs.extend(plain_parts);
         }
     }
 
@@ -1394,16 +1414,26 @@ fn extract_chunk_table_rows(table: ElementRef<'_>) -> Option<(Vec<String>, Vec<S
         return None;
     }
 
+    enum MdTableEntry {
+        Row(Vec<String>),
+        SplitText(String),
+    }
+
     let mut plain_lines = Vec::new();
-    let mut raw_rows: Vec<Vec<String>> = Vec::new();
-    let mut has_caption = false;
+    let mut md_entries: Vec<MdTableEntry> = Vec::new();
 
     if let Some(cap_sel) = cached_selector(&CAP_SEL, "caption") {
         if let Some(cap) = table.select(cap_sel).next() {
             let cap_text = clean_cell_text(cap);
             if !cap_text.is_empty() {
-                has_caption = true;
-                plain_lines.push(cap_text);
+                for piece in split_oversized_block(
+                    &cap_text,
+                    MAX_CHUNK_TOKENS,
+                    MAX_SINGLE_BLOCK_TOLERANCE_TOKENS,
+                ) {
+                    plain_lines.push(piece.clone());
+                    md_entries.push(MdTableEntry::SplitText(format!("*{piece}*")));
+                }
             }
         }
     }
@@ -1418,9 +1448,19 @@ fn extract_chunk_table_rows(table: ElementRef<'_>) -> Option<(Vec<String>, Vec<S
             .filter(|s| !s.is_empty())
             .collect();
         if !cells.is_empty() {
-            plain_lines.push(cells.join(" | "));
-            col_count = col_count.max(cells.len());
-            raw_rows.push(cells);
+            let joined = cells.join(" | ");
+            let parts =
+                split_oversized_block(&joined, MAX_CHUNK_TOKENS, MAX_SINGLE_BLOCK_TOLERANCE_TOKENS);
+            if parts.len() <= 1 {
+                plain_lines.extend(parts);
+                col_count = col_count.max(cells.len());
+                md_entries.push(MdTableEntry::Row(cells));
+            } else {
+                for part in parts {
+                    plain_lines.push(part.clone());
+                    md_entries.push(MdTableEntry::SplitText(part));
+                }
+            }
         }
     }
 
@@ -1428,17 +1468,21 @@ fn extract_chunk_table_rows(table: ElementRef<'_>) -> Option<(Vec<String>, Vec<S
         return None;
     }
 
-    let mut md_lines = Vec::with_capacity(plain_lines.len());
-    if has_caption {
-        md_lines.push(format!("*{}*", plain_lines[0]));
-    }
     let cols = col_count.max(1);
-    for (idx, row) in raw_rows.iter().enumerate() {
-        let row_str = format_gfm_row(row, cols);
-        if idx == 0 {
-            md_lines.push(format!("{row_str}\n{}", format_gfm_separator(cols)));
-        } else {
-            md_lines.push(row_str);
+    let mut md_lines = Vec::with_capacity(plain_lines.len());
+    let mut header_emitted = false;
+    for entry in md_entries {
+        match entry {
+            MdTableEntry::SplitText(s) => md_lines.push(s),
+            MdTableEntry::Row(row) => {
+                let row_str = format_gfm_row(&row, cols);
+                if !header_emitted {
+                    header_emitted = true;
+                    md_lines.push(format!("{row_str}\n{}", format_gfm_separator(cols)));
+                } else {
+                    md_lines.push(row_str);
+                }
+            }
         }
     }
 
@@ -1677,6 +1721,21 @@ mod tests {
             .iter()
             .flat_map(|s| s.md_paragraphs.iter())
             .any(|p| p.contains("```python\ndef lift():\n    return 42\n```")));
+
+        // Verify 1:1 alignment when a single <ul> exceeds MAX_SINGLE_BLOCK_TOLERANCE_TOKENS (~2000 tokens).
+        let mut big_list = String::from("<div class=\"mw-parser-output\"><ul>");
+        for i in 0..140 {
+            big_list.push_str(&format!(
+                "<li>Bullet item {i} containing detailed historical notes and references for parity checks.</li>"
+            ));
+        }
+        big_list.push_str("</ul></div>");
+        let plain_big = parse_and_merge_sections("BigList", &big_list);
+        let md_big = sanitize_sections_for_chunks("BigList", &big_list);
+        assert_eq!(plain_big.len(), md_big.len());
+        for (p, m) in plain_big.iter().zip(md_big.iter()) {
+            assert_eq!(p.paragraphs.len(), m.md_paragraphs.len());
+        }
     }
 
     #[test]

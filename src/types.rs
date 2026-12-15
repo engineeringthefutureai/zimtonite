@@ -17,7 +17,9 @@ use crate::error::{Result, ZimtoniteError};
 ///
 /// Version 2 derives portable `chunk_id` salts from the ZIM UUID instead of
 /// instance-local SQLite `books.id`.
-pub const CURRENT_CHUNKER_VERSION: u32 = 2;
+/// Version 3 splits oversized single paragraphs, lists, infobox lines, and table
+/// rows exceeding `MAX_SINGLE_BLOCK_TOLERANCE_TOKENS`.
+pub const CURRENT_CHUNKER_VERSION: u32 = 3;
 
 /// Default Reciprocal Rank Fusion smoothing constant (`k = 60`).
 pub const RRF_K: f32 = 60.0;
