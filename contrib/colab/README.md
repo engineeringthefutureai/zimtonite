@@ -63,7 +63,9 @@ endpoint serves; the parity gate catches mismatches.
 | `--gpu` | `G4` | `T4`, `L4`, `G4`, `A100`, `H100` |
 | `--max-units` | `60` | Compute-unit budget for this run. The worker finishes its current shard, then the VM stops |
 | `--wait-gpu-mins` | `30` | How long to retry when the GPU pool is empty |
-| `--batch-size` | `256` | sentence-transformers batch size |
+| `--shards` | all | Only these shard indexes, e.g. `0` or `0-39,45`: a one-shard speed test, or splitting work across sessions and machines |
+| `--batch-size` | `256` | Max prompts per GPU batch |
+| `--batch-tokens` | from VRAM | Max padded tokens per GPU batch (~4096 per GiB) |
 | `--allow-no-parity` | off | Embed even if the export has no reference samples |
 | `--progress-secs` | `30` | Interval of the live progress line (shard, chunks, tok/s, units, ETA) |
 | `--keep` | off | Leave the VM running at the end (debugging) |

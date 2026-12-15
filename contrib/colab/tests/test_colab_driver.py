@@ -125,6 +125,15 @@ class DriverTest(unittest.TestCase):
         self.assertEqual([Path(c[-1]).name for c in uploads], ["chunks_0001.jsonl.zst"])
         self.assert_vectors_match_chunks(manifest)
 
+    def test_shards_option_embeds_only_the_selection(self):
+        make_export(self.export)
+        self.assertEqual(self.run_driver("--shards", "1"), 0, self.output)
+        self.assertIn("2 shards remain", self.output)
+        self.assertEqual(sorted(p.name for p in self.export.glob("vecs_*.f16.zst")),
+                         ["vecs_0001.f16.zst"])
+        self.assertEqual(self.run_driver("--shards", "0,2"), 0, self.output)
+        self.assertIn("zimtonite index test_book --external-embed", self.output)
+
     def test_nothing_to_do_does_not_provision(self):
         make_export(self.export, shards=1)
         self.assertEqual(self.run_driver(), 0)
@@ -207,6 +216,18 @@ class TokenBudgetBatchingTest(unittest.TestCase):
         self.assertEqual(out.shape, (30, 8))
         self.assertTrue(all(n <= 10 for n in seen), seen)  # 10 x 100 tokens
         self.assertGreater(backend.oom_retries, 0)
+
+
+class ShardSpecTest(unittest.TestCase):
+    def test_parse_ranges_and_reject_unknown(self):
+        avail = set(range(10))
+        self.assertIsNone(zt_colab.parse_shard_spec(None, avail))
+        self.assertEqual(zt_colab.parse_shard_spec("0", avail), {0})
+        self.assertEqual(zt_colab.parse_shard_spec("2-4, 7", avail), {2, 3, 4, 7})
+        with self.assertRaises(SystemExit):
+            zt_colab.parse_shard_spec("8-12", avail)
+        with self.assertRaises(SystemExit):
+            zt_colab.parse_shard_spec("x", avail)
 
 
 class LivenessTest(unittest.TestCase):

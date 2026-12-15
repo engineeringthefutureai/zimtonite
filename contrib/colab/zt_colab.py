@@ -370,13 +370,40 @@ def cmd_cleanup(args) -> int:
     return 0
 
 
+def parse_shard_spec(spec: str | None, available: set[int]) -> set[int] | None:
+    """Parses ``--shards`` ("0", "0-39", "40-79,100") into indexes; None selects all."""
+    if not spec:
+        return None
+    picked: set[int] = set()
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        lo, sep, hi = part.partition("-")
+        try:
+            first, last = int(lo), int(hi) if sep else int(lo)
+        except ValueError:
+            raise SystemExit(f"--shards: bad range '{part}' (use e.g. 0-39,45)") from None
+        if first > last:
+            raise SystemExit(f"--shards: empty range '{part}'")
+        picked.update(range(first, last + 1))
+    unknown = sorted(picked - available)
+    if unknown:
+        raise SystemExit(f"--shards: no such shards {unknown[:5]} (export has {len(available)})")
+    return picked
+
+
 def cmd_run(args) -> int:
     export_dir = resolve_export_dir(args)
     manifest = load_manifest(export_dir)
     shards = {int(s["index"]): s for s in manifest["shards"]}
     done = done_shards(export_dir, manifest)
-    todo = [i for i in sorted(shards) if i not in done]
+    selected = parse_shard_spec(args.shards, set(shards))
+    todo = [i for i in sorted(shards) if i not in done and (selected is None or i in selected)]
     book = manifest["book_slug"]
+    if not todo and selected is not None:
+        log(f"selected shards already embedded; {len(done)}/{len(shards)} done overall")
+        return 0 if len(done) == len(shards) else EXIT_INCOMPLETE
     if not todo:
         log(f"all {len(shards)} shards already embedded for '{book}'")
         print(f"next: rerun `zimtonite index {book} --external-embed` (same options) to ingest and activate")
@@ -613,6 +640,9 @@ def cmd_run(args) -> int:
 
     done = done_shards(export_dir, manifest)
     log(f"{len(done)}/{len(shards)} shards embedded; runtime {fmt_hours(time.time() - started)}")
+    if selected is not None and selected <= done and len(done) < len(shards):
+        print(f"selected shards done; {len(shards) - len(done)} shards remain for other runs")
+        return 0
     if len(done) == len(shards):
         print(f"next: rerun `zimtonite index {book} --external-embed` (same options) to ingest and activate")
         return 0
@@ -635,6 +665,8 @@ def main(argv: list[str] | None = None) -> int:
     run = sub.add_parser("run", help="embed missing shards on a Colab GPU")
     common(run)
     run.add_argument("--gpu", default="G4", help="T4, L4, G4, A100, H100 (default G4)")
+    run.add_argument("--shards", help="only embed these shard indexes, e.g. 0 or 0-39,45 "
+                                      "(split work across sessions or machines)")
     run.add_argument("--max-units", type=float, default=60.0, help="compute-unit budget for this run")
     run.add_argument("--min-balance", type=float, default=5.0)
     run.add_argument("--hf-model", help="Hugging Face model id (default: manifest model_id)")
