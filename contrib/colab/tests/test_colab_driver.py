@@ -175,6 +175,40 @@ class ProgressLineTest(unittest.TestCase):
         self.assertIn("ETA ~0 min", line)
 
 
+class TokenBudgetBatchingTest(unittest.TestCase):
+    def test_batches_respect_token_budget_and_halve_on_oom(self):
+        if worker.np is None:
+            self.skipTest("numpy not installed")
+
+        class FakeOOM(Exception):
+            pass
+
+        class FakeTorch:
+            class cuda:
+                OutOfMemoryError = FakeOOM
+
+                @staticmethod
+                def empty_cache():
+                    pass
+
+        backend = worker.SentenceTransformersBackend.__new__(worker.SentenceTransformersBackend)
+        backend.torch, backend.batch_size, backend.batch_tokens = FakeTorch, 256, 1000
+        backend.max_len, backend.oom_retries = 2048, 0
+        seen = []
+
+        def encode(batch):
+            seen.append(len(batch))
+            if len(batch) > 4:
+                raise FakeOOM()
+            return worker.np.ones((len(batch), 8), dtype="float32")
+
+        backend._encode = encode
+        out = backend.embed(["p"] * 30, [100] * 20 + [400] * 10)
+        self.assertEqual(out.shape, (30, 8))
+        self.assertTrue(all(n <= 10 for n in seen), seen)  # 10 x 100 tokens
+        self.assertGreater(backend.oom_retries, 0)
+
+
 class LivenessTest(unittest.TestCase):
     def test_stale_heartbeat_and_startup_grace(self):
         live = zt_colab.Liveness(stale_secs=60, grace_secs=300)

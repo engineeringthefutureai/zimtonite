@@ -466,6 +466,8 @@ def cmd_run(args) -> int:
             worker_args += ["--model", hf_model]
         if args.max_seq_len:
             worker_args += ["--max-seq-len", str(args.max_seq_len)]
+        if args.batch_tokens:
+            worker_args += ["--batch-tokens", str(args.batch_tokens)]
         if args.allow_no_parity:
             worker_args.append("--allow-no-parity")
         if not args.skip_install and args.pip:
@@ -638,6 +640,8 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--hf-model", help="Hugging Face model id (default: manifest model_id)")
     run.add_argument("--hf-token-file", help="file holding a Hugging Face token for gated models")
     run.add_argument("--batch-size", type=int, default=256)
+    run.add_argument("--batch-tokens", type=int, default=0,
+                     help="max padded tokens per GPU batch (0 = derived from VRAM)")
     run.add_argument("--max-seq-len", type=int)
     run.add_argument("--parity-min", type=float, default=0.99)
     run.add_argument("--allow-no-parity", action="store_true")

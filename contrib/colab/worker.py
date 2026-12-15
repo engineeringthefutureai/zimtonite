@@ -176,7 +176,7 @@ class FakeBackend:
     def token_lengths(self, prompts: list[str]) -> list[int]:
         return [max(1, len(p) // 4) for p in prompts]
 
-    def embed(self, prompts: list[str]):
+    def embed(self, prompts: list[str], lengths: list[int] | None = None):
         out = []
         for p in prompts:
             seed = hashlib.sha256(p.encode("utf-8")).digest()
@@ -193,7 +193,8 @@ class FakeBackend:
 class SentenceTransformersBackend:
     """BF16 sentence-transformers backend (EmbeddingGemma does not support fp16)."""
 
-    def __init__(self, model_id: str, batch_size: int, max_seq_len: int | None):
+    def __init__(self, model_id: str, batch_size: int, max_seq_len: int | None,
+                 batch_tokens: int = 0):
         import torch  # type: ignore
         from sentence_transformers import SentenceTransformer  # type: ignore
 
@@ -205,6 +206,14 @@ class SentenceTransformersBackend:
             self.model.max_seq_length = max_seq_len
         self.max_len = int(self.model.max_seq_length)
         self.batch_size = batch_size
+        self.torch = torch
+        if not batch_tokens and device == "cuda":
+            # ~4k padded tokens per GiB of VRAM keeps attention activations of
+            # this 300M-class encoder well inside memory (L4 22 GiB -> ~90k).
+            gib = torch.cuda.get_device_properties(0).total_memory / 2**30
+            batch_tokens = int(gib * 4096)
+        self.batch_tokens = batch_tokens or 32768
+        self.oom_retries = 0
         self.name = f"sentence-transformers:{model_id}"
         self.device = torch.cuda.get_device_name(0) if device == "cuda" else "cpu"
 
@@ -212,17 +221,49 @@ class SentenceTransformersBackend:
         enc = self.model.tokenizer(prompts, add_special_tokens=True, truncation=False)
         return [len(ids) for ids in enc["input_ids"]]
 
-    def embed(self, prompts: list[str]):
+    def _encode(self, prompts: list[str]):
         # prompt="" disables any default prompt from the model config: the
         # exported prompts already carry zimtonite's doc_prefix.
         return self.model.encode(
             prompts,
-            batch_size=self.batch_size,
+            batch_size=len(prompts),
             prompt="",
             convert_to_numpy=True,
             normalize_embeddings=False,
             show_progress_bar=False,
         ).astype("float32")
+
+    def _encode_safe(self, prompts: list[str]):
+        """Encodes one batch, halving it on CUDA OOM."""
+        try:
+            return self._encode(prompts)
+        except self.torch.cuda.OutOfMemoryError:
+            self.torch.cuda.empty_cache()
+            if len(prompts) == 1:
+                raise
+            self.oom_retries += 1
+            mid = len(prompts) // 2
+            return np.concatenate([self._encode_safe(prompts[:mid]), self._encode_safe(prompts[mid:])])
+
+    def embed(self, prompts: list[str], lengths: list[int] | None = None):
+        if not prompts:
+            return np.zeros((0, 0), dtype="float32")
+        if lengths is None:
+            lengths = self.token_lengths(prompts)
+        # Batches are bounded by padded tokens (count x longest prompt, capped
+        # at the model context) as well as by --batch-size.
+        out, batch, longest = [], [], 0
+        for prompt, n in zip(prompts, lengths):
+            n = min(max(n, 1), self.max_len)
+            if batch and (len(batch) >= self.batch_size
+                          or (len(batch) + 1) * max(longest, n) > self.batch_tokens):
+                out.append(self._encode_safe(batch))
+                batch, longest = [], 0
+            batch.append(prompt)
+            longest = max(longest, n)
+        if batch:
+            out.append(self._encode_safe(batch))
+        return np.concatenate(out)
 
 
 def embed_prompts(backend, prompts: list[str], dims: int, doc_prefix: str):
@@ -237,7 +278,7 @@ def embed_prompts(backend, prompts: list[str], dims: int, doc_prefix: str):
     vectors: list = [None] * len(prompts)
 
     if normal_idx:
-        raw = backend.embed([prompts[i] for i in normal_idx])
+        raw = backend.embed([prompts[i] for i in normal_idx], [lengths[i] for i in normal_idx])
         if np is not None and not isinstance(raw, list):
             head = raw[:, :dims].astype(np.float64)
             norms = np.linalg.norm(head, axis=1, keepdims=True)
@@ -319,7 +360,9 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--root", default="/content/zt")
     ap.add_argument("--model", help="Hugging Face model id (sentence-transformers)")
-    ap.add_argument("--batch-size", type=int, default=256)
+    ap.add_argument("--batch-size", type=int, default=256, help="max prompts per batch")
+    ap.add_argument("--batch-tokens", type=int, default=0,
+                    help="max padded tokens per batch (0 = ~4096 per GiB of VRAM)")
     ap.add_argument("--max-seq-len", type=int, default=None)
     ap.add_argument("--parity-min", type=float, default=0.99)
     ap.add_argument("--allow-no-parity", action="store_true")
@@ -373,9 +416,11 @@ def main(argv: list[str] | None = None) -> int:
         else:
             if not args.model:
                 raise SystemExit("--model is required unless --fake is set")
-            backend = SentenceTransformersBackend(args.model, args.batch_size, args.max_seq_len)
+            backend = SentenceTransformersBackend(
+                args.model, args.batch_size, args.max_seq_len, args.batch_tokens
+            )
         status.update(state="parity", backend=backend.name, device=backend.device,
-                      max_len=backend.max_len, versions=library_versions())
+                      max_len=backend.max_len, batch_tokens=getattr(backend, "batch_tokens", None), versions=library_versions())
 
         samples = manifest.get("reference_samples") or []
         if args.fake:
