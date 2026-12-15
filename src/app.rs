@@ -22,8 +22,9 @@ use crate::chunker::{
 use crate::config::Config;
 use crate::db::{Database, McpTokenRecord as DbMcpTokenRecord, NewBook};
 use crate::embed::{
-    create_embed_client, validate_gemini_api_key, EmbeddingClient, ProviderTestResult,
-    DEFAULT_GEMINI_BASE_URL, DEFAULT_GEMINI_DIMENSIONS, GEMINI_COST_PER_MILLION_TOKENS_USD,
+    build_cost_breakdown, create_embed_client, validate_gemini_api_key, CostBreakdown,
+    EmbeddingClient, OpenRouterPricingCache, ProviderTestResult, DEFAULT_GEMINI_BASE_URL,
+    DEFAULT_GEMINI_DIMENSIONS, GEMINI_COST_PER_MILLION_TOKENS_USD,
 };
 use crate::error::{Result, ZimtoniteError};
 use crate::eval::EvalBackend;
@@ -606,6 +607,7 @@ pub struct AppRuntime {
     search_engine: Arc<HybridSearchEngine>,
     job_controls: Arc<Mutex<HashMap<Uuid, JobControl>>>,
     job_events_tx: broadcast::Sender<JobProgressEvent>,
+    openrouter_pricing: Arc<OpenRouterPricingCache>,
     recent_articles: Arc<Mutex<Vec<RecentArticle>>>,
     watcher: Mutex<Option<ZimDirWatcher>>,
 }
@@ -641,6 +643,7 @@ impl AppRuntime {
             search_engine,
             job_controls: Arc::new(Mutex::new(HashMap::new())),
             job_events_tx,
+            openrouter_pricing: Arc::new(OpenRouterPricingCache::new()),
             recent_articles: Arc::new(Mutex::new(Vec::new())),
             watcher: Mutex::new(None),
         });
@@ -1720,6 +1723,32 @@ impl AdminBackend for AppRuntime {
 
     fn subscribe_job_events(&self, _id: Uuid) -> broadcast::Receiver<JobProgressEvent> {
         self.job_events_tx.subscribe()
+    }
+
+    async fn job_cost_breakdown(&self, job: &JobRecord) -> Option<CostBreakdown> {
+        let provider = job
+            .provider_id
+            .as_deref()
+            .and_then(|pid| self.db.get_provider(pid).ok().flatten());
+        let ckpt: crate::index::JobCheckpoint = job
+            .checkpoint
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_default();
+        let model_hint = provider
+            .as_ref()
+            .map(|p| p.model.as_str())
+            .unwrap_or("text-embedding-3-small");
+        let quote = self.openrouter_pricing.quote_for_model(model_hint).await;
+        let tokens_processed = job.tokens_processed.max(ckpt.tokens_processed_stage2);
+        Some(build_cost_breakdown(
+            tokens_processed,
+            ckpt.tokens_estimated,
+            job.spend_usd,
+            job.estimated_cost_usd,
+            provider.as_ref(),
+            &quote,
+        ))
     }
 
     async fn list_providers(&self) -> Result<Vec<ProviderConfig>> {

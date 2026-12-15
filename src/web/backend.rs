@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-use crate::embed::ProviderTestResult;
+use crate::embed::{CostBreakdown, ProviderTestResult};
 use crate::error::{Result, ZimtoniteError};
 use crate::index::JobCheckpoint;
 use crate::mcp::{McpBackend, McpReadResult};
@@ -247,6 +247,9 @@ pub struct JobTelemetrySnapshot {
     pub percent: f64,
     /// Unit suffix for throughput rate display.
     pub rate_unit: String,
+    /// Transparent token and OpenRouter equivalent cost breakdown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost: Option<CostBreakdown>,
 }
 
 impl JobTelemetrySnapshot {
@@ -293,6 +296,7 @@ impl JobTelemetrySnapshot {
             elapsed_secs,
             percent,
             rate_unit,
+            cost: None,
             job,
         }
     }
@@ -411,6 +415,11 @@ pub trait AdminBackend: Send + Sync {
 
     /// Subscribes to live [`JobProgressEvent`] updates for SSE streaming.
     fn subscribe_job_events(&self, id: Uuid) -> broadcast::Receiver<JobProgressEvent>;
+
+    /// Builds a token & OpenRouter equivalent cost breakdown for `job`.
+    async fn job_cost_breakdown(&self, _job: &JobRecord) -> Option<CostBreakdown> {
+        None
+    }
 
     // --- Providers ---
 

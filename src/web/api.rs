@@ -137,7 +137,9 @@ async fn api_job_detail<B: LibraryBackend + AdminBackend>(
 ) -> Response {
     match state.backend.get_job(id).await {
         Ok(Some(job)) => {
-            (StatusCode::OK, Json(JobTelemetrySnapshot::from_job(job))).into_response()
+            let mut snap = JobTelemetrySnapshot::from_job(job);
+            snap.cost = state.backend.job_cost_breakdown(&snap.job).await;
+            (StatusCode::OK, Json(snap)).into_response()
         }
         Ok(None) => (StatusCode::NOT_FOUND, "job not found").into_response(),
         Err(err) => (err.status_code(), err.to_string()).into_response(),

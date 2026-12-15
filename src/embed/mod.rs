@@ -3,6 +3,7 @@
 mod gemini;
 mod math;
 mod openai;
+pub mod openrouter;
 
 use std::sync::Arc;
 
@@ -18,6 +19,9 @@ pub use gemini::{
 };
 pub use math::{quantize_i8, truncate_and_l2_normalize};
 pub use openai::OpenAiCompatibleClient;
+pub use openrouter::{
+    build_cost_breakdown, CostBreakdown, OpenRouterPriceQuote, OpenRouterPricingCache,
+};
 
 /// Result of testing connectivity and dimensionality of an embedding provider.
 #[derive(Debug, Clone, PartialEq, Eq)]

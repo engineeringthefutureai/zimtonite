@@ -1336,7 +1336,8 @@ async fn job_detail_page<B: AdminBackend + LibraryBackend>(
         Err(err) => return (err.status_code(), err.to_string()).into_response(),
     };
     let log_text = state.backend.get_job_log(id).await.unwrap_or_default();
-    let snap = JobTelemetrySnapshot::from_job(job.clone());
+    let mut snap = JobTelemetrySnapshot::from_job(job.clone());
+    snap.cost = state.backend.job_cost_breakdown(&job).await;
     let pct = progress_percent(job.items_done, job.items_total);
     let pct_str = format!("{:.1}", snap.percent);
     let stages = [
@@ -1483,9 +1484,17 @@ async fn job_detail_page<B: AdminBackend + LibraryBackend>(
                     }
                 }
                 article class="stat-card" {
-                    span class="type-label-sm text-muted" { "Spend / est." }
+                    span class="type-label-sm text-muted" { "Spend / OpenRouter equiv." }
                     span class="type-mono-md tabular-nums" id="job-spend" {
-                        (format!("${:.2} / ${:.2}", job.spend_usd, job.estimated_cost_usd))
+                        @if let Some(ref cost) = snap.cost {
+                            @if cost.is_cloud {
+                                (format!("${:.4} / ~${:.4}", cost.actual_spend_usd, cost.actual_estimated_usd))
+                            } @else {
+                                "$0.00 local · " (format!("~${:.4} / ~${:.4} OpenRouter", cost.openrouter_ref_spend_usd, cost.openrouter_ref_estimated_usd))
+                            }
+                        } @else {
+                            (format!("${:.2} / ${:.2}", job.spend_usd, job.estimated_cost_usd))
+                        }
                     }
                 }
                 article class=(if job.error_count > 0 { "stat-card stat-card-warning" } else { "stat-card" }) {
@@ -1493,6 +1502,14 @@ async fn job_detail_page<B: AdminBackend + LibraryBackend>(
                     span class="type-mono-md tabular-nums" id="job-errors" {
                         (job.retry_count) " retries · " (job.error_count) " failures"
                     }
+                }
+            }
+
+            p class="type-mono-sm text-muted tabular-nums" id="job-cost-note" {
+                @if let Some(ref cost) = snap.cost {
+                    (&cost.explanation)
+                } @else {
+                    "Cost formula: actual_spend = (tokens_processed / 1,000,000) * provider_rate_usd ($0.00 for local models)."
                 }
             }
 
@@ -1556,6 +1573,18 @@ async fn job_detail_page<B: AdminBackend + LibraryBackend>(
                     var tokTxt = fmtNum(d.tokens_processed || 0);
                     if (d.tokens_estimated > 0) tokTxt += ' / ~' + fmtNum(d.tokens_estimated);
                     document.getElementById('job-tokens').textContent = tokTxt;
+                    if (d.cost) {
+                      var spendEl = document.getElementById('job-spend');
+                      if (spendEl) {
+                        spendEl.textContent = d.cost.is_cloud
+                          ? ('$' + d.cost.actual_spend_usd.toFixed(4) + ' / ~$' + d.cost.actual_estimated_usd.toFixed(4))
+                          : ('$0.00 local · ~$' + d.cost.openrouter_ref_spend_usd.toFixed(4) + ' / ~$' + d.cost.openrouter_ref_estimated_usd.toFixed(4) + ' OpenRouter');
+                      }
+                      var noteEl = document.getElementById('job-cost-note');
+                      if (noteEl && d.cost.explanation) {
+                        noteEl.textContent = d.cost.explanation;
+                      }
+                    }
                     document.getElementById('job-errors').textContent = (d.retry_count || 0) + ' retries · ' + (d.error_count || 0) + ' failures';
                   }
                   function pollOnce() {
