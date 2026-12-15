@@ -749,6 +749,11 @@ impl AppRuntime {
         Ok(record)
     }
 
+    /// Subscribes to live indexing progress events across all jobs.
+    pub fn subscribe_all_job_events(&self) -> broadcast::Receiver<JobProgressEvent> {
+        self.job_events_tx.subscribe()
+    }
+
     /// Exports a book's active index artifacts into a `.tar.zst` bundle file.
     pub async fn export_index_bundle_to_path(
         &self,
@@ -891,16 +896,23 @@ impl AppRuntime {
             };
             let meta = archive.metadata()?;
             let size_bytes = std::fs::metadata(&path)?.len();
-            let filtered_article_count = if archive.entry_count() > 0 {
+            let prev = existing_before.get(&slug);
+            let filtered_article_count = if let Some(old) = prev.filter(|old| {
+                old.uuid == meta.uuid && old.size_bytes == size_bytes && old.article_count > 0
+            }) {
+                old.article_count
+            } else if archive.entry_count() > 0 {
+                tracing::info!(
+                    slug = %slug,
+                    entries = archive.entry_count(),
+                    "counting readable articles in ZIM directory"
+                );
                 archive.count_article_entries()?
             } else {
                 meta.article_count
             };
 
-            let allow_scripts = existing_before
-                .get(&slug)
-                .map(|b| b.allow_scripts)
-                .unwrap_or(false);
+            let allow_scripts = prev.map(|b| b.allow_scripts).unwrap_or(false);
 
             let new_book = NewBook {
                 slug: slug.clone(),
@@ -915,7 +927,6 @@ impl AppRuntime {
                 allow_scripts,
             };
 
-            let prev = existing_before.get(&slug);
             let record = self.db.upsert_book(&new_book)?;
             if record.index_status == IndexStatus::None {
                 let active_dir = book_index_dir(&self.config.indexes_dir, &record.slug);

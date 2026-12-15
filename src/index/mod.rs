@@ -40,13 +40,131 @@ pub use traits::{
 pub use vector_store::{normalize_l2, VectorBookIndex, VectorHit};
 pub use watcher::{scan_zims_dir, ZimDirWatcher, ZimWatchEvent};
 
+use std::fmt::Write as _;
+use std::time::{Duration, Instant};
+
+use tokio::sync::broadcast;
+
 use crate::app::AppRuntime;
 use crate::config::{Config, ExportArgs, ImportArgs, IndexArgs};
 use crate::error::Result;
-use crate::types::JobRecord;
+use crate::types::{JobProgressEvent, JobRecord, JobStage, JobStatus};
+
+/// Formats an integer with ASCII comma thousands separators for CLI output.
+pub fn format_cli_count(value: u64) -> String {
+    let raw = value.to_string();
+    let len = raw.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (idx, ch) in raw.chars().enumerate() {
+        if idx > 0 && (len - idx) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Formats seconds as a compact CLI duration (`Xh Ym`, `Ym Zs`, or `Zs`).
+pub fn format_cli_duration(seconds: u64) -> String {
+    if seconds >= 3600 {
+        format!("{}h {}m", seconds / 3600, (seconds % 3600) / 60)
+    } else if seconds >= 60 {
+        format!("{}m {}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{seconds}s")
+    }
+}
+
+/// Formats a single [`JobProgressEvent`] into a concise human-readable `stderr` line.
+pub fn format_cli_progress_line(ev: &JobProgressEvent) -> String {
+    let mut line = String::with_capacity(160);
+    let _ = write!(
+        line,
+        "[stage {}/5 {}] {} {}",
+        ev.stage.stage_number(),
+        ev.stage.as_str(),
+        ev.book_slug,
+        format_cli_count(ev.items_done)
+    );
+    if ev.items_total > 0 {
+        let pct = (ev.items_done.min(ev.items_total) as f64 / ev.items_total as f64) * 100.0;
+        let _ = write!(line, "/{} ({pct:.1}%)", format_cli_count(ev.items_total));
+    }
+    if ev.rate_per_sec > 0.0 {
+        let unit = if ev.rate_unit.trim().is_empty() {
+            "items/s"
+        } else {
+            ev.rate_unit.trim()
+        };
+        let _ = write!(line, " | {:.1} {unit}", ev.rate_per_sec);
+    }
+    if ev.chunks_processed > 0 {
+        let _ = write!(line, " | chunks={}", format_cli_count(ev.chunks_processed));
+    }
+    if ev.tokens_processed > 0 {
+        let _ = write!(line, " | tokens={}", format_cli_count(ev.tokens_processed));
+    }
+    if ev.spend_usd > 0.0 {
+        let _ = write!(line, " | spend=${:.4}", ev.spend_usd);
+    }
+    if ev.error_count > 0 {
+        let _ = write!(line, " | errors={}", format_cli_count(ev.error_count));
+    }
+    if ev.elapsed_secs > 0 {
+        let _ = write!(line, " | elapsed={}", format_cli_duration(ev.elapsed_secs));
+    }
+    if let Some(eta) = ev.eta_seconds {
+        let _ = write!(line, " | eta={}", format_cli_duration(eta));
+    }
+    if ev.status != JobStatus::Running {
+        let _ = write!(line, " | status={}", ev.status.as_str());
+    }
+    if let Some(msg) = ev
+        .message
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        let _ = write!(line, " | {msg}");
+    }
+    line
+}
+
+fn spawn_cli_progress_reporter(
+    mut rx: broadcast::Receiver<JobProgressEvent>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut last_printed: Option<Instant> = None;
+        let mut last_state: Option<(JobStage, JobStatus)> = None;
+        let min_interval = Duration::from_secs(2);
+
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    let transition = last_state != Some((ev.stage, ev.status));
+                    let has_msg = ev.message.as_deref().is_some_and(|m| !m.trim().is_empty());
+                    let due = last_printed.is_none_or(|t| t.elapsed() >= min_interval);
+                    if transition || has_msg || due {
+                        eprintln!("{}", format_cli_progress_line(&ev));
+                        last_printed = Some(Instant::now());
+                        last_state = Some((ev.stage, ev.status));
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    eprintln!("[progress] skipped {skipped} intermediate events");
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    })
+}
 
 /// Executes (or resumes) the durable 5-stage indexing pipeline for a book.
 pub async fn run_index_job(config: &Config, args: &IndexArgs) -> Result<JobRecord> {
+    eprintln!(
+        "opening library and scanning ZIM archives in {} ...",
+        config.zims_dir.display()
+    );
     let runtime = AppRuntime::open(config.clone())?;
     let mut options = JobRunnerOptions {
         mode: args.mode,
@@ -59,16 +177,42 @@ pub async fn run_index_job(config: &Config, args: &IndexArgs) -> Result<JobRecor
         options.worker_threads = threads.clamp(1, 32);
     }
     if let Some(secs) = args.batch_probe_secs {
-        options.batch_probe_interval = std::time::Duration::from_secs(secs.max(1));
+        options.batch_probe_interval = Duration::from_secs(secs.max(1));
     }
-    runtime
+
+    eprintln!(
+        "starting {} indexing for '{}' (threads={}, provider={}) ...",
+        args.mode.as_str(),
+        args.book,
+        options.worker_threads,
+        args.provider.as_deref().unwrap_or("default")
+    );
+
+    let reporter = spawn_cli_progress_reporter(runtime.subscribe_all_job_events());
+    let result = runtime
         .run_index_headless_with_batch_urls(
             &args.book,
             args.provider.as_deref(),
             &args.batch_urls,
             options,
         )
-        .await
+        .await;
+    reporter.abort();
+
+    let record = result?;
+    eprintln!(
+        "[done] book={} job={} mode={} status={} stage={} items={}/{} tokens={} spend=${:.4}",
+        record.book_slug,
+        record.id,
+        record.mode.as_str(),
+        record.status.as_str(),
+        record.stage.as_str(),
+        format_cli_count(record.items_done),
+        format_cli_count(record.items_total),
+        format_cli_count(record.tokens_processed),
+        record.spend_usd,
+    );
+    Ok(record)
 }
 
 /// Exports a book's active index artifacts into a portable `.tar.zst` bundle file.
@@ -85,4 +229,66 @@ pub async fn run_import_bundle(config: &Config, args: &ImportArgs) -> Result<Imp
     runtime
         .import_index_bundle_from_path(&args.bundle, args.book.as_deref())
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+    use uuid::Uuid;
+
+    use super::{format_cli_count, format_cli_duration, format_cli_progress_line};
+    use crate::types::{JobMode, JobProgressEvent, JobStage, JobStatus};
+
+    #[test]
+    fn cli_progress_formatter_renders_stage_rate_eta_and_status() {
+        let ev = JobProgressEvent {
+            job_id: Uuid::nil(),
+            book_id: 1,
+            book_slug: "wikipedia_en_all".to_string(),
+            mode: JobMode::KeywordOnly,
+            stage: JobStage::KeywordIndex,
+            status: JobStatus::Running,
+            items_done: 173_240,
+            items_total: 10_000_000,
+            rate_per_sec: 1245.5,
+            eta_seconds: Some(7890),
+            tokens_processed: 42_000_000,
+            spend_usd: 0.0,
+            error_count: 0,
+            retry_count: 0,
+            articles_processed: 173_240,
+            total_html_articles: 10_000_000,
+            indexed_articles: 165_000,
+            chunks_processed: 512_000,
+            tokens_estimated: 120_000_000,
+            elapsed_secs: 139,
+            rate_unit: "articles/s".to_string(),
+            message: None,
+            timestamp: Utc::now(),
+        };
+
+        let line = format_cli_progress_line(&ev);
+        assert_eq!(
+            line,
+            "[stage 2/5 keyword_index] wikipedia_en_all 173,240/10,000,000 (1.7%) | 1245.5 articles/s | chunks=512,000 | tokens=42,000,000 | elapsed=2m 19s | eta=2h 11m"
+        );
+        assert_eq!(format_cli_count(0), "0");
+        assert_eq!(format_cli_duration(45), "45s");
+
+        let paused = JobProgressEvent {
+            stage: JobStage::Embed,
+            status: JobStatus::Paused,
+            spend_usd: 1.25,
+            error_count: 2,
+            eta_seconds: None,
+            message: Some("waiting for batch worker".to_string()),
+            ..ev
+        };
+        let paused_line = format_cli_progress_line(&paused);
+        assert!(paused_line.contains("[stage 3/5 embed]"));
+        assert!(paused_line.contains("spend=$1.2500"));
+        assert!(paused_line.contains("errors=2"));
+        assert!(paused_line.contains("status=paused"));
+        assert!(paused_line.contains("waiting for batch worker"));
+    }
 }
