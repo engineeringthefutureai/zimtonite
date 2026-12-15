@@ -108,6 +108,12 @@ impl CancellationToken {
     pub fn is_paused(&self) -> bool {
         self.signal() == JobControlSignal::Pause
     }
+
+    /// Resolves as soon as the job control signal transitions away from `Run`.
+    pub async fn wait_for_stop(&self) {
+        let mut rx = self.rx.clone();
+        let _ = rx.wait_for(|&sig| sig != JobControlSignal::Run).await;
+    }
 }
 
 fn default_worker_threads() -> usize {
@@ -1347,7 +1353,18 @@ impl JobRunner {
                                 {
                                     break;
                                 }
-                                match rx.recv().await {
+                                let next_block = tokio::select! {
+                                    biased;
+                                    _ = token.wait_for_stop() => {
+                                        abort_stage3!();
+                                        if let Some(stopped) = self.check_control(job, ckpt, token)? {
+                                            return Ok(Some(stopped));
+                                        }
+                                        break;
+                                    }
+                                    msg = rx.recv() => msg,
+                                };
+                                match next_block {
                                     Some(Ok(block)) => {
                                         pending_articles_scanned += block.articles_scanned;
                                         pending_indexed_articles += block.indexed_articles;
@@ -1522,10 +1539,21 @@ impl JobRunner {
             }
 
             // If nothing is in flight yet (producer still working on the very first block),
-            // yield briefly before re-checking producer channel.
+            // wait for producer output or an immediate Pause/Cancel control signal.
             if in_flight.is_empty() {
                 if let Some(ref mut rx) = direct_rx {
-                    match rx.recv().await {
+                    let next_block = tokio::select! {
+                        biased;
+                        _ = token.wait_for_stop() => {
+                            abort_stage3!();
+                            if let Some(stopped) = self.check_control(job, ckpt, token)? {
+                                return Ok(Some(stopped));
+                            }
+                            continue;
+                        }
+                        msg = rx.recv() => msg,
+                    };
+                    match next_block {
                         Some(Ok(block)) => {
                             pending_articles_scanned += block.articles_scanned;
                             pending_indexed_articles += block.indexed_articles;
@@ -1546,9 +1574,22 @@ impl JobRunner {
                 continue;
             }
 
-            // Wait for the next completed or failed in-flight batch.
-            let Some(joined) = in_flight.join_next().await else {
-                continue;
+            // Wait for the next completed/failed in-flight batch or an immediate Pause/Cancel signal.
+            let joined = tokio::select! {
+                biased;
+                _ = token.wait_for_stop() => {
+                    abort_stage3!();
+                    if let Some(stopped) = self.check_control(job, ckpt, token)? {
+                        return Ok(Some(stopped));
+                    }
+                    continue;
+                }
+                next = in_flight.join_next() => {
+                    let Some(joined) = next else {
+                        continue;
+                    };
+                    joined
+                }
             };
             let res = joined
                 .map_err(|err| ZimtoniteError::Internal(format!("embed task panicked: {err}")))?;
@@ -3417,5 +3458,78 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![500]
         );
+    }
+
+    #[tokio::test]
+    async fn cancellation_token_wait_for_stop_interrupts_slow_in_flight_stage_embed() {
+        struct SlowEmbedder(ProviderConfig);
+
+        #[async_trait]
+        impl EmbeddingClient for SlowEmbedder {
+            fn config(&self) -> &ProviderConfig {
+                &self.0
+            }
+
+            async fn embed_documents(&self, _texts: &[String]) -> Result<Vec<Vec<f32>>> {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok(Vec::new())
+            }
+
+            async fn embed_query(&self, _query: &str) -> Result<Vec<f32>> {
+                Ok(vec![1.0; 4])
+            }
+
+            async fn test_connection(&self) -> Result<ProviderTestResult> {
+                Ok(ProviderTestResult {
+                    reachable: true,
+                    model: "slow".to_string(),
+                    dimensions: 4,
+                    latency_ms: 1,
+                })
+            }
+        }
+
+        struct SlowFactory(Arc<SlowEmbedder>);
+
+        #[async_trait]
+        impl EmbedderFactory for SlowFactory {
+            async fn create_client(
+                &self,
+                _config: &ProviderConfig,
+            ) -> Result<Arc<dyn EmbeddingClient>> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let dir = TempDir::new().expect("temp dir");
+        let cfg = Config::with_data_dir(dir.path()).expect("cfg");
+        let prov = test_provider(false);
+        let stores = MemStores::new(test_book(), Some(prov.clone()));
+        let embedder = Arc::new(SlowEmbedder(prov));
+        let runner = JobRunner::new(
+            cfg,
+            stores.clone(),
+            stores.clone(),
+            stores,
+            Arc::new(SlowFactory(embedder)),
+            JobRunnerOptions {
+                mode: JobMode::SemanticOnly,
+                ..Default::default()
+            },
+        );
+        let (control, token) = JobControl::new();
+        let pause_ctrl = control.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            pause_ctrl.pause();
+        });
+
+        let started = Instant::now();
+        let res = runner
+            .run("test_wiki", Some("prov-1"), test_source(4), token)
+            .await
+            .expect("clean pause");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(res.status, JobStatus::Paused);
     }
 }

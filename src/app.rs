@@ -744,10 +744,13 @@ impl AppRuntime {
         let source: Arc<dyn ChunkSource> = Arc::new(ZimChunkSource::new(archive));
         let runner = self.build_runner_with_batch_urls(options, batch_url_overrides);
         self.relay_runner_events(&runner);
-        let (_control, token) = JobControl::new();
-        let record = runner
+        let (control, token) = JobControl::new();
+        let signal_handle = spawn_cli_pause_signal_handler(control);
+        let run_res = runner
             .run(&book.slug, effective_provider.as_deref(), source, token)
-            .await?;
+            .await;
+        signal_handle.abort();
+        let record = run_res?;
 
         self.index_cache.write().await.remove(&book.slug);
         Ok(record)
@@ -2861,6 +2864,31 @@ fn env_index_threads() -> Option<usize> {
     env_non_empty("ZIMTONITE_INDEX_THREADS")
         .and_then(|s| s.parse::<usize>().ok())
         .map(|n| n.clamp(1, 32))
+}
+
+fn spawn_cli_pause_signal_handler(control: JobControl) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(mut sigterm) => {
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = sigterm.recv() => {}
+                    }
+                }
+                Err(_) => {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        eprintln!("\nreceived shutdown signal; pausing job and flushing checkpoint...");
+        control.pause();
+    })
 }
 
 struct ChannelWriter {
