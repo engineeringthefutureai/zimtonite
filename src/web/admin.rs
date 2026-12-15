@@ -22,8 +22,8 @@ use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
 use uuid::Uuid;
 
+use crate::app::parse_url_list;
 use crate::config::Config;
-use crate::embed::ProviderTestResult;
 use crate::types::{
     BookRecord, JobProgressEvent, JobRecord, JobStage, JobStatus, ProviderAdapter, ProviderConfig,
     SearchHit,
@@ -33,7 +33,7 @@ use crate::web::auth::{
     hash_password, resolve_admin_password_hash, verify_csrf_token, verify_password, AdminAuthState,
     SessionInfo, SessionStore,
 };
-use crate::web::backend::{AdminBackend, LibraryBackend};
+use crate::web::backend::{AdminBackend, LibraryBackend, ProviderTestReport};
 use crate::web::layout::{
     format_bytes, format_int, icon_arrow_left, icon_book, icon_bug, icon_check, icon_info,
     icon_jobs, icon_providers, icon_settings, icon_system, icon_warning, page_shell,
@@ -1674,6 +1674,8 @@ struct ProviderForm {
     name: String,
     adapter: String,
     base_url: String,
+    #[serde(default)]
+    batch_urls: Option<String>,
     model: String,
     dimensions: u32,
     api_key: Option<String>,
@@ -1710,7 +1712,7 @@ async fn render_providers_view<B: AdminBackend>(
     theme: ThemeMode,
     edit_id: Option<&str>,
     notice: Option<&str>,
-    test_banner: Option<(&str, std::result::Result<ProviderTestResult, String>)>,
+    test_banner: Option<(&str, ProviderTestReport)>,
 ) -> Response {
     let providers = match state.backend.list_providers().await {
         Ok(p) => p,
@@ -1738,26 +1740,49 @@ async fn render_providers_view<B: AdminBackend>(
                 }
             }
 
-            @if let Some((pname, res)) = test_banner {
-                @match res {
-                    Ok(tr) => {
-                        div role="status" class="alert alert-success" {
-                            div class="alert-content" {
-                                (icon_check("icon"))
-                                p class="type-mono-sm tabular-nums" {
-                                    "Test passed for " (pname) ": model=" (&tr.model)
-                                    " · " (tr.dimensions) " dimensions · " (tr.latency_ms) " ms"
+            @if let Some((pname, report)) = test_banner {
+                @let banner_class = if report.online.is_ok() { "alert alert-success" } else { "alert alert-danger" };
+                div role=(if report.online.is_ok() { "status" } else { "alert" }) class=(banner_class) {
+                    div class="alert-content stack-sm" {
+                        @match &report.online {
+                            Ok(tr) => {
+                                div class="cluster" {
+                                    (icon_check("icon"))
+                                    p class="type-mono-sm tabular-nums" {
+                                        "Online endpoint OK for " (pname) " (" (&report.online_url) "): model=" (&tr.model)
+                                        " · " (tr.dimensions) " dimensions · " (tr.latency_ms) " ms"
+                                    }
+                                }
+                            }
+                            Err(err_msg) => {
+                                div class="cluster" {
+                                    (icon_warning("icon"))
+                                    p class="type-body-md" {
+                                        "Online endpoint failed for " (pname) " (" (&report.online_url) "): " (err_msg)
+                                    }
                                 }
                             }
                         }
-                    }
-                    Err(err_msg) => {
-                        div role="alert" class="alert alert-danger" {
-                            div class="alert-content" {
-                                (icon_warning("icon"))
-                                p class="type-body-md" {
-                                    "Test failed for " (pname) ": " (err_msg)
+                        @if !report.batch_endpoints.is_empty() {
+                            ul class="type-mono-sm tabular-nums" style="margin: 0; padding-left: 1.25rem;" {
+                                @for ep in &report.batch_endpoints {
+                                    li {
+                                        @if ep.ok {
+                                            "Batch OK · " (&ep.url)
+                                            @if let Some(ms) = ep.latency_ms {
+                                                " · " (ms) " ms"
+                                            }
+                                            @if let Some(dims) = ep.dimensions {
+                                                " · " (dims) " dimensions"
+                                            }
+                                        } @else {
+                                            "Batch offline · " (&ep.url) " — " (ep.error.as_deref().unwrap_or("unavailable"))
+                                        }
+                                    }
                                 }
+                            }
+                            p class="type-body-sm text-muted" {
+                                "Offline batch endpoints are tolerated during indexing; the indexer probes down machines periodically until one recovers."
                             }
                         }
                     }
@@ -1780,7 +1805,16 @@ async fn render_providers_view<B: AdminBackend>(
                                 div {
                                     h2 class="type-title-md" { (&p.name) }
                                     p class="type-mono-md text-muted" {
-                                        (p.adapter.as_str()) " · " (&p.base_url)
+                                        (p.adapter.as_str()) " · Online URL: " (&p.base_url)
+                                    }
+                                    @if p.has_dedicated_batch_urls() {
+                                        p class="type-mono-sm text-muted" {
+                                            "Batch indexing URLs: " (p.normalized_batch_urls().join(", "))
+                                        }
+                                    } @else {
+                                        p class="type-body-sm text-muted" {
+                                            "Batch indexing URLs: Reuses online search URL"
+                                        }
                                     }
                                 }
                                 @if p.is_cloud {
@@ -1835,8 +1869,14 @@ async fn render_providers_view<B: AdminBackend>(
                     }
                 }
                 div class="form-group" {
-                    label for="p-url" class="form-label" { "Base URL" }
+                    label for="p-url" class="form-label" { "Online Base URL" }
                     input id="p-url" name="base_url" type="url" required value=[editing.map(|e| e.base_url.as_str())] placeholder="http://127.0.0.1:8080" class="input input-mono";
+                }
+                div class="form-group" {
+                    label for="p-batch-urls" class="form-label" { "Batch indexing URLs (optional)" }
+                    textarea id="p-batch-urls" name="batch_urls" rows="3" placeholder="Optional: one URL per line (or comma-separated). Leave empty to reuse the online search URL." class="input input-mono" {
+                        (editing.map(|e| e.batch_urls.join("\n")).unwrap_or_default())
+                    }
                 }
                 div class="form-group" {
                     label for="p-model" class="form-label" { "Model" }
@@ -1923,12 +1963,18 @@ async fn providers_save<B: AdminBackend + LibraryBackend>(
         .filter(|k| !k.is_empty())
         .or(existing_key);
 
+    let batch_urls = form
+        .batch_urls
+        .as_deref()
+        .map(parse_url_list)
+        .unwrap_or_default();
+
     let provider = ProviderConfig {
         id,
         name: form.name.trim().to_string(),
         adapter,
         base_url: form.base_url.trim().to_string(),
-        batch_urls: Vec::new(),
+        batch_urls,
         model: form.model.trim().to_string(),
         dimensions: form.dimensions,
         api_key,
@@ -1964,12 +2010,8 @@ async fn providers_test<B: AdminBackend + LibraryBackend>(
         return (StatusCode::NOT_FOUND, "provider not found").into_response();
     };
 
-    let res = state
-        .backend
-        .test_provider(&provider)
-        .await
-        .map_err(|e| e.to_string());
-    if res.is_err() {
+    let report = state.backend.test_provider_detailed(&provider).await;
+    if report.online.is_err() {
         state
             .metrics
             .embedding_errors_total
@@ -1983,7 +2025,7 @@ async fn providers_test<B: AdminBackend + LibraryBackend>(
         ThemeMode::Auto,
         None,
         None,
-        Some((&provider.name, res)),
+        Some((&provider.name, report)),
     )
     .await
 }
@@ -2524,6 +2566,7 @@ async fn settings_webhook<B: AdminBackend + LibraryBackend>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::embed::ProviderTestResult;
     use crate::types::{SearchMode, SearchQuery, SearchResponse};
     use crate::web::auth::SESSION_COOKIE_NAME;
     use crate::web::backend::{
@@ -2544,6 +2587,7 @@ mod tests {
         tokens: Mutex<Vec<(McpTokenRecord, String)>>,
         books: Mutex<Vec<BookRecord>>,
         jobs: Mutex<Vec<JobRecord>>,
+        providers: Mutex<Vec<ProviderConfig>>,
         tx: broadcast::Sender<JobProgressEvent>,
     }
 
@@ -2557,6 +2601,7 @@ mod tests {
                 tokens: Mutex::new(Vec::new()),
                 books: Mutex::new(Vec::new()),
                 jobs: Mutex::new(Vec::new()),
+                providers: Mutex::new(Vec::new()),
                 tx,
             }
         }
@@ -2743,16 +2788,22 @@ mod tests {
             self.tx.subscribe()
         }
         async fn list_providers(&self) -> crate::error::Result<Vec<ProviderConfig>> {
-            Ok(Vec::new())
+            Ok(self.providers.lock().await.clone())
         }
         async fn save_provider(
             &self,
             provider: ProviderConfig,
         ) -> crate::error::Result<ProviderConfig> {
+            let mut guard = self.providers.lock().await;
+            guard.retain(|p| p.id != provider.id);
+            guard.push(provider.clone());
             Ok(provider)
         }
-        async fn delete_provider(&self, _id: &str) -> crate::error::Result<bool> {
-            Ok(true)
+        async fn delete_provider(&self, id: &str) -> crate::error::Result<bool> {
+            let mut guard = self.providers.lock().await;
+            let len = guard.len();
+            guard.retain(|p| p.id != id);
+            Ok(guard.len() < len)
         }
         async fn test_provider(
             &self,
@@ -2928,5 +2979,67 @@ mod tests {
         let text = std::str::from_utf8(&body).expect("utf8");
         assert!(text.contains("zimtonite_http_requests_total"));
         assert!(text.contains("zimtonite_jobs_active"));
+    }
+
+    #[tokio::test]
+    async fn saves_and_renders_provider_batch_urls() {
+        let cfg = Config::with_data_dir(".").expect("cfg");
+        let hash = hash_password("secret-pw").expect("hash");
+        let backend = Arc::new(MockAdminBackend::new(Some(hash)));
+        let sessions = Arc::new(SessionStore::default());
+        let (sid, csrf) = sessions.create_session().await;
+        let metrics = WebMetrics::new();
+        let app = router(cfg, backend.clone(), sessions, metrics);
+
+        let form_body = format!(
+            "_csrf={csrf}&name=Cluster+Embed&adapter=openai_compatible\
+             &base_url=http%3A%2F%2Fonline-svc%3A11434%2Fv1\
+             &batch_urls=http%3A%2F%2Fgpu1%3A11434%2Fv1%0D%0Ahttp%3A%2F%2Fgpu2%3A11434%2Fv1\
+             &model=embeddinggemma&dimensions=256"
+        );
+        let save_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/providers")
+                    .header(header::COOKIE, format!("{SESSION_COOKIE_NAME}={sid}"))
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(form_body))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(save_res.status(), StatusCode::SEE_OTHER);
+
+        let saved = backend.list_providers().await.expect("list");
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].base_url, "http://online-svc:11434/v1");
+        assert_eq!(
+            saved[0].batch_urls,
+            vec![
+                "http://gpu1:11434/v1".to_string(),
+                "http://gpu2:11434/v1".to_string(),
+            ]
+        );
+
+        let page_res = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/admin/providers")
+                    .header(header::COOKIE, format!("{SESSION_COOKIE_NAME}={sid}"))
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(page_res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(page_res.into_body(), usize::MAX)
+            .await
+            .expect("bytes");
+        let html = std::str::from_utf8(&bytes).expect("utf8");
+        assert!(html.contains("Online URL: http://online-svc:11434/v1"));
+        assert!(html.contains("Batch indexing URLs: http://gpu1:11434/v1, http://gpu2:11434/v1"));
     }
 }

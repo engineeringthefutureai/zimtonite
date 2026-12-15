@@ -89,6 +89,15 @@ pub struct IndexArgs {
     /// Optional hard USD spend cap that pauses the job if exceeded.
     #[arg(long, value_name = "USD")]
     pub max_cost_usd: Option<f64>,
+
+    /// Optional batch indexing embedding URLs (comma-separated or repeated),
+    /// overriding the provider's online URL for Stage 3 indexing only.
+    #[arg(long = "batch-url", value_delimiter = ',', value_name = "URL")]
+    pub batch_urls: Vec<String>,
+
+    /// Interval in seconds between probes when batch embedding endpoints are offline.
+    #[arg(long, env = "ZIMTONITE_EMBED_BATCH_PROBE_SECS", value_name = "SECS")]
+    pub batch_probe_secs: Option<u64>,
 }
 
 /// Arguments for `zimtonite eval`.
@@ -384,5 +393,36 @@ admin_password_hash = "$argon2id$v=19$m=19456,t=2,p=1$abc$xyz"
         assert!(matches!(cli.command, Command::Mcp));
         let cfg = Config::from_parsed_cli(&cli).expect("config builds");
         assert_eq!(cfg.data_dir, PathBuf::from("/tmp/z"));
+    }
+
+    #[test]
+    fn parses_index_batch_urls_and_probe_secs() {
+        let cli = Cli::try_parse_from([
+            "zimtonite",
+            "index",
+            "wiki_en",
+            "--batch-url",
+            "http://gpu1:11435/v1,http://gpu2:11435/v1",
+            "--batch-url",
+            "http://gpu3:11435/v1",
+            "--batch-probe-secs",
+            "120",
+        ])
+        .expect("index cli parses");
+        match cli.command {
+            Command::Index(args) => {
+                assert_eq!(args.book, "wiki_en");
+                assert_eq!(
+                    args.batch_urls,
+                    vec![
+                        "http://gpu1:11435/v1",
+                        "http://gpu2:11435/v1",
+                        "http://gpu3:11435/v1",
+                    ]
+                );
+                assert_eq!(args.batch_probe_secs, Some(120));
+            }
+            other => panic!("expected index subcommand, got {other:?}"),
+        }
     }
 }

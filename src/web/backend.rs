@@ -198,6 +198,32 @@ pub trait LibraryBackend: Send + Sync {
     }
 }
 
+/// Result of probing a single dedicated batch embedding endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchEndpointProbe {
+    /// Endpoint base URL that was tested.
+    pub url: String,
+    /// Whether the probe succeeded.
+    pub ok: bool,
+    /// Probe round-trip latency in milliseconds when available.
+    pub latency_ms: Option<u64>,
+    /// Reported embedding dimensions when available.
+    pub dimensions: Option<u32>,
+    /// Error message when `ok` is `false`.
+    pub error: Option<String>,
+}
+
+/// Combined connectivity report for a provider's online and batch endpoints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderTestReport {
+    /// Primary `base_url` used for online semantic and hybrid search.
+    pub online_url: String,
+    /// Connectivity test result for the primary online URL.
+    pub online: std::result::Result<ProviderTestResult, String>,
+    /// Probe results for any configured `batch_urls`.
+    pub batch_endpoints: Vec<BatchEndpointProbe>,
+}
+
 /// Backend operations needed for Admin UI, auth persistence, jobs SSE, and `/api/*`.
 #[async_trait]
 pub trait AdminBackend: Send + Sync {
@@ -313,6 +339,19 @@ pub trait AdminBackend: Send + Sync {
 
     /// Tests connectivity, model availability, dimensions, and latency for a provider.
     async fn test_provider(&self, provider: &ProviderConfig) -> Result<ProviderTestResult>;
+
+    /// Tests connectivity for the primary online URL and any configured batch URLs.
+    async fn test_provider_detailed(&self, provider: &ProviderConfig) -> ProviderTestReport {
+        let online = self
+            .test_provider(provider)
+            .await
+            .map_err(|err| err.to_string());
+        ProviderTestReport {
+            online_url: provider.base_url.clone(),
+            online,
+            batch_endpoints: Vec::new(),
+        }
+    }
 
     // --- Debug & System ---
 

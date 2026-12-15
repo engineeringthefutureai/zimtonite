@@ -42,13 +42,21 @@ use crate::types::JobRecord;
 /// Executes (or resumes) the durable 5-stage indexing pipeline for a book.
 pub async fn run_index_job(config: &Config, args: &IndexArgs) -> Result<JobRecord> {
     let runtime = AppRuntime::open(config.clone())?;
-    let options = JobRunnerOptions {
+    let mut options = JobRunnerOptions {
         confirm_cost: args.confirm_cost,
         max_cost_usd: args.max_cost_usd,
         reindex: args.reindex,
         ..Default::default()
     };
+    if let Some(secs) = args.batch_probe_secs {
+        options.batch_probe_interval = std::time::Duration::from_secs(secs.max(1));
+    }
     runtime
-        .run_index_headless(&args.book, args.provider.as_deref(), options)
+        .run_index_headless_with_batch_urls(
+            &args.book,
+            args.provider.as_deref(),
+            &args.batch_urls,
+            options,
+        )
         .await
 }

@@ -47,9 +47,10 @@ use crate::types::{
     SearchResponse,
 };
 use crate::web::backend::{
-    read_proc_rss_bytes, AdminBackend, ArticleInfobox, BookDiskUsage, ContentBackend, ContentEntry,
-    DebugSearchComparison, DeleteBookReport, LibraryBackend, McpTokenRecord, ProviderHealthSummary,
-    RecentArticle, RescanReport, SystemInfo,
+    read_proc_rss_bytes, AdminBackend, ArticleInfobox, BatchEndpointProbe, BookDiskUsage,
+    ContentBackend, ContentEntry, DebugSearchComparison, DeleteBookReport, LibraryBackend,
+    McpTokenRecord, ProviderHealthSummary, ProviderTestReport, RecentArticle, RescanReport,
+    SystemInfo,
 };
 use crate::zim::ZimArchive;
 
@@ -318,6 +319,24 @@ impl DbProviderStore {
 impl ProviderStore for DbProviderStore {
     fn get_provider(&self, id: &str) -> Result<Option<ProviderConfig>> {
         self.db.get_provider(id)
+    }
+}
+
+/// [`ProviderStore`] wrapper that transiently overrides `batch_urls` without modifying SQLite.
+struct BatchOverrideProviderStore {
+    inner: Arc<dyn ProviderStore>,
+    batch_urls: Vec<String>,
+}
+
+impl ProviderStore for BatchOverrideProviderStore {
+    fn get_provider(&self, id: &str) -> Result<Option<ProviderConfig>> {
+        let Some(mut provider) = self.inner.get_provider(id)? else {
+            return Ok(None);
+        };
+        if !self.batch_urls.is_empty() {
+            provider.batch_urls = self.batch_urls.clone();
+        }
+        Ok(Some(provider))
     }
 }
 
@@ -690,6 +709,18 @@ impl AppRuntime {
         provider_override: Option<&str>,
         options: JobRunnerOptions,
     ) -> Result<JobRecord> {
+        self.run_index_headless_with_batch_urls(book_query, provider_override, &[], options)
+            .await
+    }
+
+    /// Runs a foreground/headless indexing job with optional transient `--batch-url` overrides.
+    pub async fn run_index_headless_with_batch_urls(
+        &self,
+        book_query: &str,
+        provider_override: Option<&str>,
+        batch_url_overrides: &[String],
+        options: JobRunnerOptions,
+    ) -> Result<JobRecord> {
         self.rescan_zims_sync()?;
         let book = resolve_book_sync(&self.db, book_query)?
             .ok_or_else(|| ZimtoniteError::NotFound(format!("book '{book_query}'")))?;
@@ -701,7 +732,7 @@ impl AppRuntime {
 
         let archive = self.archives.get_or_open(&book).await?;
         let source: Arc<dyn ChunkSource> = Arc::new(ZimChunkSource::new(archive));
-        let runner = self.build_runner(options);
+        let runner = self.build_runner_with_batch_urls(options, batch_url_overrides);
         self.relay_runner_events(&runner);
         let (_control, token) = JobControl::new();
         let record = runner
@@ -791,6 +822,9 @@ impl AppRuntime {
         }
 
         let base_url = env_non_empty("ZIMTONITE_EMBED_BASE_URL");
+        let batch_urls = env_non_empty("ZIMTONITE_EMBED_BATCH_URLS")
+            .map(|raw| parse_url_list(&raw))
+            .unwrap_or_default();
         let model = env_non_empty("ZIMTONITE_EMBED_MODEL");
         let dimensions = env_non_empty("ZIMTONITE_EMBED_DIMENSIONS")
             .and_then(|s| s.parse::<u32>().ok())
@@ -803,6 +837,7 @@ impl AppRuntime {
 
         self.seed_providers_from_values(
             base_url,
+            batch_urls,
             model,
             dimensions,
             api_key,
@@ -816,6 +851,7 @@ impl AppRuntime {
     fn seed_providers_from_values(
         &self,
         openai_base_url: Option<String>,
+        openai_batch_urls: Vec<String>,
         openai_model: Option<String>,
         openai_dimensions: u32,
         openai_api_key: Option<String>,
@@ -839,7 +875,7 @@ impl AppRuntime {
                 name: format!("Local OpenAI-compatible ({model})"),
                 adapter: ProviderAdapter::OpenAiCompatible,
                 base_url,
-                batch_urls: Vec::new(),
+                batch_urls: openai_batch_urls,
                 model,
                 dimensions: openai_dimensions.max(1),
                 api_key: openai_api_key,
@@ -877,11 +913,29 @@ impl AppRuntime {
     }
 
     fn build_runner(&self, options: JobRunnerOptions) -> JobRunner {
+        self.build_runner_with_batch_urls(options, &[])
+    }
+
+    fn build_runner_with_batch_urls(
+        &self,
+        options: JobRunnerOptions,
+        batch_url_overrides: &[String],
+    ) -> JobRunner {
+        let base_store: Arc<dyn ProviderStore> = Arc::new(DbProviderStore::new(self.db.clone()));
+        let provider_store = if batch_url_overrides.is_empty() {
+            base_store
+        } else {
+            Arc::new(BatchOverrideProviderStore {
+                inner: base_store,
+                batch_urls: batch_url_overrides.to_vec(),
+            })
+        };
+
         JobRunner::new(
             self.config.clone(),
             Arc::new(DbBookStore::new(self.db.clone())),
             Arc::new(DbJobStore::new(self.db.clone())),
-            Arc::new(DbProviderStore::new(self.db.clone())),
+            provider_store,
             Arc::new(HttpEmbedderFactory),
             options,
         )
@@ -908,11 +962,14 @@ impl AppRuntime {
         let (control, token) = JobControl::new();
         self.job_controls.lock().await.insert(job.id, control);
 
-        let options = JobRunnerOptions {
+        let mut options = JobRunnerOptions {
             confirm_cost,
             reindex: false,
             ..Default::default()
         };
+        if let Some(probe_interval) = env_batch_probe_interval() {
+            options.batch_probe_interval = probe_interval;
+        }
         let runner = self.build_runner(options);
         self.relay_runner_events(&runner);
 
@@ -1662,6 +1719,57 @@ impl AdminBackend for AppRuntime {
         client.test_connection().await
     }
 
+    async fn test_provider_detailed(&self, provider: &ProviderConfig) -> ProviderTestReport {
+        let online_fut = async {
+            let client = create_embed_client(provider).map_err(|err| err.to_string())?;
+            client
+                .test_connection()
+                .await
+                .map_err(|err| err.to_string())
+        };
+
+        let batch_urls = provider.normalized_batch_urls();
+        let batch_futs = batch_urls.into_iter().map(|url| {
+            let endpoint_cfg = provider.with_base_url(&url);
+            async move {
+                match create_embed_client(&endpoint_cfg) {
+                    Ok(client) => match client.test_connection().await {
+                        Ok(res) => BatchEndpointProbe {
+                            url,
+                            ok: true,
+                            latency_ms: Some(res.latency_ms),
+                            dimensions: Some(res.dimensions),
+                            error: None,
+                        },
+                        Err(err) => BatchEndpointProbe {
+                            url,
+                            ok: false,
+                            latency_ms: None,
+                            dimensions: None,
+                            error: Some(err.to_string()),
+                        },
+                    },
+                    Err(err) => BatchEndpointProbe {
+                        url,
+                        ok: false,
+                        latency_ms: None,
+                        dimensions: None,
+                        error: Some(err.to_string()),
+                    },
+                }
+            }
+        });
+
+        let (online, batch_endpoints) =
+            tokio::join!(online_fut, futures::future::join_all(batch_futs));
+
+        ProviderTestReport {
+            online_url: provider.base_url.clone(),
+            online,
+            batch_endpoints,
+        }
+    }
+
     async fn debug_search(
         &self,
         query: &str,
@@ -2165,6 +2273,29 @@ fn env_non_empty(name: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Parses a comma-, semicolon-, or newline-delimited list of URLs, deduplicating in order.
+pub fn parse_url_list(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for part in raw.split([',', ';', '\n', '\r']) {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn env_batch_probe_interval() -> Option<Duration> {
+    env_non_empty("ZIMTONITE_EMBED_BATCH_PROBE_SECS")
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+        .map(Duration::from_secs)
+}
+
 fn file_size_or_zero(path: &Path) -> u64 {
     std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
@@ -2379,6 +2510,7 @@ mod tests {
 
         app.seed_providers_from_values(
             Some("http://127.0.0.1:11434/v1".to_string()),
+            Vec::new(),
             Some("embeddinggemma-2:latest".to_string()),
             256,
             None,
@@ -2392,10 +2524,137 @@ mod tests {
         assert_eq!(providers.len(), 1);
         assert_eq!(providers[0].adapter, ProviderAdapter::OpenAiCompatible);
         assert_eq!(providers[0].dimensions, 256);
+        assert!(providers[0].batch_urls.is_empty());
         assert_eq!(
             providers[0].query_prefix.as_deref(),
             Some("task: search result | query: ")
         );
+    }
+
+    #[test]
+    fn seeds_batch_urls_and_overrides_without_mutating_db() {
+        let urls =
+            parse_url_list(" http://gpu1:11434/v1 , http://gpu2:11434/v1;\nhttp://gpu1:11434/v1\n");
+        assert_eq!(
+            urls,
+            vec![
+                "http://gpu1:11434/v1".to_string(),
+                "http://gpu2:11434/v1".to_string(),
+            ]
+        );
+
+        let dir = TempDir::new().expect("tempdir");
+        let cfg = Config::with_data_dir(dir.path()).expect("cfg");
+        let app = AppRuntime::open(cfg).expect("open app");
+        for p in app.db.list_providers().expect("list") {
+            app.db.delete_provider(&p.id).expect("clear");
+        }
+
+        app.seed_providers_from_values(
+            Some("http://online:11434/v1".to_string()),
+            urls.clone(),
+            Some("embeddinggemma-2:latest".to_string()),
+            256,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("seed");
+
+        let db_store = DbProviderStore::new(app.db.clone());
+        let saved = db_store
+            .get_provider("default-openai")
+            .expect("get")
+            .expect("provider");
+        assert_eq!(saved.base_url, "http://online:11434/v1");
+        assert_eq!(saved.batch_urls, urls);
+
+        let override_store = BatchOverrideProviderStore {
+            inner: Arc::new(db_store.clone()),
+            batch_urls: vec!["http://transient:11434/v1".to_string()],
+        };
+        let overridden = override_store
+            .get_provider("default-openai")
+            .expect("get")
+            .expect("provider");
+        assert_eq!(overridden.base_url, "http://online:11434/v1");
+        assert_eq!(
+            overridden.batch_urls,
+            vec!["http://transient:11434/v1".to_string()]
+        );
+
+        // SQLite row was not mutated by the transient override.
+        let reloaded = db_store
+            .get_provider("default-openai")
+            .expect("get")
+            .expect("provider");
+        assert_eq!(reloaded.batch_urls, urls);
+    }
+
+    #[tokio::test]
+    async fn test_provider_detailed_probes_online_and_batch_urls() {
+        use axum::{
+            routing::{get, post},
+            Json, Router,
+        };
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let ok_addr = listener.local_addr().expect("addr");
+        let app_mock = Router::new()
+            .route(
+                "/v1/models",
+                get(|| async { Json(serde_json::json!({ "data": [{ "id": "embeddinggemma" }] })) }),
+            )
+            .route(
+                "/v1/embeddings",
+                post(|| async {
+                    Json(serde_json::json!({
+                        "data": [{ "embedding": vec![0.1_f32; 256], "index": 0 }],
+                        "usage": { "total_tokens": 2 }
+                    }))
+                }),
+            );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app_mock).await;
+        });
+
+        // Reserve and immediately close a port so it refuses connections reliably.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind closed");
+        let down_addr = closed_listener.local_addr().expect("down addr");
+        drop(closed_listener);
+
+        let dir = TempDir::new().expect("tempdir");
+        let cfg = Config::with_data_dir(dir.path()).expect("cfg");
+        let runtime = AppRuntime::open(cfg).expect("open app");
+
+        let provider = ProviderConfig {
+            id: "test".to_string(),
+            name: "Test".to_string(),
+            adapter: ProviderAdapter::OpenAiCompatible,
+            base_url: format!("http://{ok_addr}/v1"),
+            batch_urls: vec![
+                format!("http://{ok_addr}/v1"),
+                format!("http://{down_addr}/v1"),
+            ],
+            model: "embeddinggemma".to_string(),
+            dimensions: 256,
+            api_key: None,
+            is_cloud: false,
+            query_prefix: None,
+            doc_prefix: None,
+            cost_per_million_tokens: None,
+        };
+
+        let report = runtime.test_provider_detailed(&provider).await;
+        assert!(report.online.is_ok(), "online probe should succeed");
+        assert_eq!(report.batch_endpoints.len(), 2);
+        assert!(report.batch_endpoints[0].ok);
+        assert!(!report.batch_endpoints[1].ok);
+        assert!(report.batch_endpoints[1].error.is_some());
+
+        server.abort();
     }
 
     fn write_synthetic_test_zim(path: &Path) {
