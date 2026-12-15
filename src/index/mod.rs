@@ -1,5 +1,6 @@
 //! Durable 5-stage indexing pipeline (Tantivy BM25, spool, embedding, usearch HNSW, manifest).
 
+pub mod batch_pool;
 pub mod manifest;
 pub mod runner;
 pub mod spool;
@@ -8,6 +9,7 @@ pub mod traits;
 pub mod vector_store;
 pub mod watcher;
 
+pub use batch_pool::{BatchEndpoint, BatchEndpointPool};
 pub use manifest::{
     activate_staging_dir, book_index_dir, book_staging_dir, manifest_path, promote_staging_item,
     read_manifest, verify_manifest, verify_provider_matches_manifest, write_manifest_atomic,

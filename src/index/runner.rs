@@ -1,7 +1,7 @@
 //! Durable 5-stage indexing job runner with checkpoints, adaptive batching,
 //! cost guards, moving-average rate/ETA, pause/resume/cancel, and SSE events.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -9,11 +9,13 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch};
+use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::config::Config;
 use crate::embed::EmbeddingClient;
 use crate::error::{Result, ZimtoniteError};
+use crate::index::batch_pool::BatchEndpointPool;
 use crate::index::manifest::{
     book_index_dir, book_staging_dir, promote_staging_item, verify_manifest, write_manifest_atomic,
     TANTIVY_SUBDIR, VECTORS_FILENAME,
@@ -135,6 +137,13 @@ pub struct JobRunnerOptions {
     pub max_cost_usd: Option<f64>,
     /// Force a fresh job instead of resuming a previous interrupted job.
     pub reindex: bool,
+    /// Interval between health probes when batch embedding endpoints are down.
+    pub batch_probe_interval: Duration,
+    /// Optional cap on all-endpoints-down probe cycles before auto-pausing.
+    ///
+    /// `None` (default) waits and probes periodically indefinitely so jobs
+    /// survive on-demand batch workers being offline for hours or days.
+    pub max_unavailable_probe_rounds: Option<usize>,
 }
 
 impl Default for JobRunnerOptions {
@@ -153,6 +162,8 @@ impl Default for JobRunnerOptions {
             confirm_cost: false,
             max_cost_usd: None,
             reindex: false,
+            batch_probe_interval: Duration::from_secs(60),
+            max_unavailable_probe_rounds: None,
         }
     }
 }
@@ -670,29 +681,76 @@ impl JobRunner {
             ckpt.chunks_embedded,
         )?;
 
-        let client = self.embedders.create_client(provider).await?;
+        let batch_urls = provider.effective_batch_urls();
+        let mut endpoint_clients = Vec::with_capacity(batch_urls.len());
+        for url in &batch_urls {
+            let ep_cfg = provider.with_base_url(url.clone());
+            let client = self.embedders.create_client(&ep_cfg).await?;
+            endpoint_clients.push((url.clone(), client));
+        }
+        let mut pool = BatchEndpointPool::new(endpoint_clients, self.options.batch_probe_interval)?;
 
         job.stage = JobStage::Embed;
         job.items_total = ckpt.chunks_spooled;
         job.items_done = ckpt.chunks_embedded;
         ckpt.stage = Some(JobStage::Embed);
-        self.save_checkpoint(job, ckpt, Some("embedding spooled chunks".into()))?;
+        let init_msg = if pool.endpoint_count() > 1 {
+            format!(
+                "embedding spooled chunks across {} endpoints",
+                pool.endpoint_count()
+            )
+        } else {
+            format!("embedding spooled chunks via {}", batch_urls[0])
+        };
+        self.jobs.append_job_log(job.id, "info", &init_msg)?;
+        self.save_checkpoint(job, ckpt, Some(init_msg))?;
 
         let mut batch_size = ckpt.current_batch_size.clamp(
             self.options.min_embed_batch_size.max(1),
             self.options.max_embed_batch_size.max(1),
         );
         let mut consecutive_errors = 0_usize;
+        let mut unavailable_rounds = 0_usize;
         let mut tracker = RateTracker::new(0.3);
+
+        struct PendingBatch {
+            seq: u64,
+            records: Vec<SpoolChunkRecord>,
+            texts: Vec<String>,
+            tokens: u64,
+        }
+        struct CompletedBatch {
+            records: Vec<SpoolChunkRecord>,
+            vectors: Vec<Vec<f32>>,
+            tokens: u64,
+            elapsed: Duration,
+        }
+        struct InFlightResult {
+            ep_idx: usize,
+            ep_url: String,
+            batch: PendingBatch,
+            outcome: Result<Vec<Vec<f32>>>,
+            retries_used: u64,
+            elapsed: Duration,
+        }
+
+        let mut spool_eof = false;
+        let mut next_seq_to_enqueue = 0_u64;
+        let mut next_seq_to_commit = 0_u64;
+        let mut pending: VecDeque<PendingBatch> = VecDeque::new();
+        let mut completed: BTreeMap<u64, CompletedBatch> = BTreeMap::new();
+        let mut in_flight: JoinSet<InFlightResult> = JoinSet::new();
 
         loop {
             if let Some(stopped) = self.check_control(job, ckpt, token)? {
+                in_flight.abort_all();
                 vec_writer.flush()?;
                 return Ok(Some(stopped));
             }
 
             if let Some(cap) = self.options.max_cost_usd {
                 if job.spend_usd >= cap {
+                    in_flight.abort_all();
                     vec_writer.flush()?;
                     let reason = format!(
                         "paused: spend ${:.4} reached budget cap ${:.4}",
@@ -706,70 +764,242 @@ impl JobRunner {
                 }
             }
 
-            let batch = reader.read_batch(batch_size)?;
-            if batch.is_empty() {
+            // Probe any down endpoints whose backoff deadline has elapsed.
+            for (_idx, url, probe_res) in pool.probe_due_endpoints().await {
+                if let Ok(res) = probe_res {
+                    if res.reachable {
+                        let msg = format!("batch embedding endpoint online: {url}");
+                        let _ = self.jobs.append_job_log(job.id, "info", &msg);
+                        self.emit_progress(job, tracker.rate(), None, Some(msg));
+                    }
+                }
+            }
+
+            // Fill pending queue enough to saturate healthy endpoints without reading
+            // far ahead into RAM.
+            let target_buffer = pool.healthy_count().max(1);
+            while !spool_eof && pending.len() < target_buffer {
+                let batch = reader.read_batch(batch_size)?;
+                if batch.is_empty() {
+                    spool_eof = true;
+                    break;
+                }
+                let texts: Vec<String> = batch.iter().map(format_chunk_for_embedding).collect();
+                let tokens: u64 = batch
+                    .iter()
+                    .map(|r| u64::from(r.pointer.tokens.max(1)))
+                    .sum();
+                pending.push_back(PendingBatch {
+                    seq: next_seq_to_enqueue,
+                    records: batch,
+                    texts,
+                    tokens,
+                });
+                next_seq_to_enqueue += 1;
+            }
+
+            if pending.is_empty() && in_flight.is_empty() && completed.is_empty() {
                 break;
             }
 
-            let texts: Vec<String> = batch.iter().map(format_chunk_for_embedding).collect();
-            let batch_tokens: u64 = batch
-                .iter()
-                .map(|r| u64::from(r.pointer.tokens.max(1)))
-                .sum();
+            // Dispatch pending batches concurrently across all healthy idle endpoints.
+            while let Some(batch) = pending.front() {
+                let _ = batch;
+                let Some((ep_idx, ep_url, client)) = pool.acquire_idle_healthy() else {
+                    break;
+                };
+                let batch = pending.pop_front().expect("checked front");
+                let max_retries = self.options.max_retries_per_batch;
+                let base_backoff_ms = self.options.base_backoff_ms;
 
-            let batch_start = Instant::now();
-            match self
-                .embed_batch_with_retry(&client, &texts, job, &mut consecutive_errors)
-                .await
-            {
+                in_flight.spawn(async move {
+                    let started = Instant::now();
+                    let (outcome, retries_used) = embed_batch_with_transient_retries(
+                        &client,
+                        &batch.texts,
+                        max_retries,
+                        base_backoff_ms,
+                    )
+                    .await;
+                    InFlightResult {
+                        ep_idx,
+                        ep_url,
+                        batch,
+                        outcome,
+                        retries_used,
+                        elapsed: started.elapsed(),
+                    }
+                });
+            }
+
+            // If nothing is in flight and all endpoints are currently down, wait until
+            // the next probe deadline while staying responsive to Pause / Cancel.
+            if in_flight.is_empty() && !pending.is_empty() && pool.healthy_count() == 0 {
+                unavailable_rounds += 1;
+                if self
+                    .options
+                    .max_unavailable_probe_rounds
+                    .is_some_and(|max| unavailable_rounds >= max)
+                {
+                    let reason = format!(
+                        "auto-paused after {} probe cycles with all batch endpoints unavailable: {}",
+                        unavailable_rounds,
+                        job.last_error.as_deref().unwrap_or("unreachable")
+                    );
+                    job.status = JobStatus::Paused;
+                    job.last_error = Some(reason.clone());
+                    self.save_checkpoint(job, ckpt, Some(reason.clone()))?;
+                    self.jobs.append_job_log(job.id, "warn", &reason)?;
+                    return Ok(Some(job.clone()));
+                }
+
+                let wait_secs = self.options.batch_probe_interval.as_secs().max(1);
+                let msg = format!(
+                    "all {} batch embedding endpoint(s) unavailable; waiting and probing every {}s",
+                    pool.endpoint_count(),
+                    wait_secs
+                );
+                if unavailable_rounds == 1 || unavailable_rounds % 10 == 0 {
+                    let _ = self.jobs.append_job_log(job.id, "warn", &msg);
+                }
+                self.save_checkpoint_with_rate(job, ckpt, 0.0, None, Some(msg))?;
+
+                let deadline = pool.earliest_probe_deadline().unwrap_or_else(|| {
+                    tokio::time::Instant::now() + self.options.batch_probe_interval
+                });
+                loop {
+                    if let Some(stopped) = self.check_control(job, ckpt, token)? {
+                        vec_writer.flush()?;
+                        return Ok(Some(stopped));
+                    }
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let slice = (deadline - now).min(Duration::from_millis(100));
+                    tokio::time::sleep(slice).await;
+                }
+                continue;
+            }
+
+            // Wait for the next completed or failed in-flight batch.
+            let Some(joined) = in_flight.join_next().await else {
+                continue;
+            };
+            let res = joined
+                .map_err(|err| ZimtoniteError::Internal(format!("embed task panicked: {err}")))?;
+            job.retry_count += res.retries_used;
+
+            match res.outcome {
                 Ok(vectors) => {
-                    if vectors.len() != batch.len() {
+                    if vectors.len() != res.batch.records.len() {
+                        pool.release_only(res.ep_idx);
                         return Err(ZimtoniteError::Embedding(format!(
-                            "embedding batch size mismatch: sent {}, received {}",
-                            batch.len(),
+                            "embedding batch size mismatch from {}: sent {}, received {}",
+                            res.ep_url,
+                            res.batch.records.len(),
                             vectors.len()
                         )));
                     }
-
-                    for (rec, vec) in batch.iter().zip(vectors.iter()) {
+                    for vec in &vectors {
                         if vec.len() != provider.dimensions as usize {
+                            pool.release_only(res.ep_idx);
                             return Err(ZimtoniteError::ManifestMismatch(format!(
-                                "provider returned {}-d vector, expected {}-d",
+                                "provider {} returned {}-d vector, expected {}-d",
+                                res.ep_url,
                                 vec.len(),
                                 provider.dimensions
                             )));
                         }
-                        vec_writer.append(rec.pointer.chunk_id, vec)?;
-                    }
-                    vec_writer.flush()?;
-
-                    let elapsed = batch_start.elapsed();
-                    let rate = tracker.record(batch.len() as u64, elapsed);
-                    ckpt.chunks_embedded += batch.len() as u64;
-                    job.items_done = ckpt.chunks_embedded;
-                    job.tokens_processed += batch_tokens;
-                    if provider.is_cloud {
-                        let delta_cost = (batch_tokens as f64 / 1_000_000.0)
-                            * provider.cost_per_million_tokens.unwrap_or(0.0);
-                        job.spend_usd += delta_cost;
                     }
 
-                    // Cautiously grow batch size when healthy.
-                    if batch_size < self.options.max_embed_batch_size {
-                        batch_size = (batch_size * 2).min(self.options.max_embed_batch_size);
-                    }
-                    ckpt.current_batch_size = batch_size;
+                    pool.release_success(res.ep_idx);
+                    consecutive_errors = 0;
+                    unavailable_rounds = 0;
 
-                    let eta = tracker.eta_seconds(job.items_done, job.items_total);
-                    self.save_checkpoint_with_rate(job, ckpt, rate, eta, None)?;
+                    completed.insert(
+                        res.batch.seq,
+                        CompletedBatch {
+                            records: res.batch.records,
+                            vectors,
+                            tokens: res.batch.tokens,
+                            elapsed: res.elapsed,
+                        },
+                    );
+
+                    // Flush contiguous completed batches in strict sequence order so
+                    // VectorSpoolWriter and SQLite checkpoints remain crash-safe.
+                    let mut flushed_any = false;
+                    let mut last_rate = tracker.rate();
+                    while let Some(done_batch) = completed.remove(&next_seq_to_commit) {
+                        for (rec, vec) in done_batch.records.iter().zip(done_batch.vectors.iter()) {
+                            vec_writer.append(rec.pointer.chunk_id, vec)?;
+                        }
+                        ckpt.chunks_embedded += done_batch.records.len() as u64;
+                        job.items_done = ckpt.chunks_embedded;
+                        job.tokens_processed += done_batch.tokens;
+                        if provider.is_cloud {
+                            let delta_cost = (done_batch.tokens as f64 / 1_000_000.0)
+                                * provider.cost_per_million_tokens.unwrap_or(0.0);
+                            job.spend_usd += delta_cost;
+                        }
+                        last_rate =
+                            tracker.record(done_batch.records.len() as u64, done_batch.elapsed);
+                        next_seq_to_commit += 1;
+                        flushed_any = true;
+                    }
+
+                    if flushed_any {
+                        vec_writer.flush()?;
+                        if batch_size < self.options.max_embed_batch_size {
+                            batch_size = (batch_size * 2).min(self.options.max_embed_batch_size);
+                        }
+                        ckpt.current_batch_size = batch_size;
+                        let eta = tracker.eta_seconds(job.items_done, job.items_total);
+                        self.save_checkpoint_with_rate(job, ckpt, last_rate, eta, None)?;
+                    }
                 }
-                Err(err) => {
-                    // Back off batch size and auto-pause if consecutive error limit reached.
+                Err(err) if err.is_embedding_unavailable() => {
+                    job.error_count += 1;
+                    job.retry_count += 1;
+                    job.last_error = Some(err.to_string());
+                    pool.mark_down(res.ep_idx, err.to_string());
+                    let _ = self.jobs.append_job_log(
+                        job.id,
+                        "warn",
+                        &format!(
+                            "batch endpoint {} unavailable (re-queueing batch {}): {err}",
+                            res.ep_url, res.batch.seq
+                        ),
+                    );
+                    pending.push_front(res.batch);
                     batch_size = (batch_size / 2).max(self.options.min_embed_batch_size.max(1));
                     ckpt.current_batch_size = batch_size;
-                    vec_writer.flush()?;
+                }
+                Err(err) => {
+                    pool.release_only(res.ep_idx);
+                    if matches!(err, ZimtoniteError::ManifestMismatch(_)) {
+                        in_flight.abort_all();
+                        return Err(err);
+                    }
+                    consecutive_errors += 1;
+                    job.error_count += 1;
+                    job.last_error = Some(err.to_string());
+                    let _ = self.jobs.append_job_log(
+                        job.id,
+                        "warn",
+                        &format!(
+                            "embedding error from {} (consecutive={consecutive_errors}): {err}",
+                            res.ep_url
+                        ),
+                    );
+                    pending.push_front(res.batch);
+                    batch_size = (batch_size / 2).max(self.options.min_embed_batch_size.max(1));
+                    ckpt.current_batch_size = batch_size;
 
                     if consecutive_errors >= self.options.max_consecutive_errors {
+                        in_flight.abort_all();
+                        vec_writer.flush()?;
                         let reason = format!(
                             "auto-paused after {consecutive_errors} consecutive embedding errors: {err}"
                         );
@@ -779,10 +1009,20 @@ impl JobRunner {
                         self.jobs.append_job_log(job.id, "warn", &reason)?;
                         return Ok(Some(job.clone()));
                     }
-                    return Err(err);
                 }
             }
         }
+
+        let ep_summary: Vec<String> = pool
+            .summary()
+            .into_iter()
+            .map(|(url, count, _)| format!("{url}={count} batches"))
+            .collect();
+        let _ = self.jobs.append_job_log(
+            job.id,
+            "info",
+            &format!("stage 3 embed distribution: {}", ep_summary.join(", ")),
+        );
 
         vec_writer.flush()?;
         job.stage = JobStage::VectorIndex;
@@ -791,50 +1031,6 @@ impl JobRunner {
         ckpt.stage = Some(JobStage::VectorIndex);
         self.save_checkpoint(job, ckpt, Some("building vector index".into()))?;
         Ok(None)
-    }
-
-    async fn embed_batch_with_retry(
-        &self,
-        client: &Arc<dyn EmbeddingClient>,
-        texts: &[String],
-        job: &mut JobRecord,
-        consecutive_errors: &mut usize,
-    ) -> Result<Vec<Vec<f32>>> {
-        let mut attempt = 0_usize;
-        loop {
-            match client.embed_documents(texts).await {
-                Ok(vectors) => {
-                    *consecutive_errors = 0;
-                    return Ok(vectors);
-                }
-                Err(err) => {
-                    *consecutive_errors += 1;
-                    job.error_count += 1;
-                    job.last_error = Some(err.to_string());
-                    let _ = self.jobs.append_job_log(
-                        job.id,
-                        "warn",
-                        &format!("embedding error (consecutive={consecutive_errors}): {err}"),
-                    );
-
-                    if *consecutive_errors >= self.options.max_consecutive_errors {
-                        return Err(err);
-                    }
-
-                    let retryable = err.is_transient() || err.is_embedding_unavailable();
-                    if retryable && attempt < self.options.max_retries_per_batch {
-                        attempt += 1;
-                        job.retry_count += 1;
-                        let shift = (attempt - 1).min(6) as u32;
-                        let delay_ms = self.options.base_backoff_ms.saturating_mul(1_u64 << shift);
-                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                        continue;
-                    }
-
-                    return Err(err);
-                }
-            }
-        }
     }
 
     fn stage_vector_index(
@@ -1063,6 +1259,37 @@ fn format_chunk_for_embedding(rec: &SpoolChunkRecord) -> String {
         format!("{}\n\n{}", rec.title, rec.text)
     } else {
         format!("{} - {}\n\n{}", rec.title, rec.section_title, rec.text)
+    }
+}
+
+async fn embed_batch_with_transient_retries(
+    client: &Arc<dyn EmbeddingClient>,
+    texts: &[String],
+    max_retries_per_batch: usize,
+    base_backoff_ms: u64,
+) -> (Result<Vec<Vec<f32>>>, u64) {
+    let mut attempt = 0_usize;
+    let mut retries_used = 0_u64;
+    loop {
+        match client.embed_documents(texts).await {
+            Ok(vectors) => return (Ok(vectors), retries_used),
+            Err(err) => {
+                // Fail over immediately on availability errors so the pool can route
+                // the batch to another healthy endpoint or wait on a probe schedule.
+                if err.is_embedding_unavailable() {
+                    return (Err(err), retries_used);
+                }
+                if err.is_transient() && attempt < max_retries_per_batch {
+                    attempt += 1;
+                    retries_used += 1;
+                    let shift = (attempt - 1).min(6) as u32;
+                    let delay_ms = base_backoff_ms.saturating_mul(1_u64 << shift);
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    continue;
+                }
+                return (Err(err), retries_used);
+            }
+        }
     }
 }
 
@@ -1596,6 +1823,8 @@ mod tests {
                 max_retries_per_batch: 2,
                 max_consecutive_errors: 3,
                 base_backoff_ms: 1,
+                batch_probe_interval: Duration::from_millis(5),
+                max_unavailable_probe_rounds: Some(2),
                 ..Default::default()
             },
         );
@@ -1622,5 +1851,290 @@ mod tests {
             .expect("cancel");
         assert_eq!(cancelled.status, JobStatus::Cancelled);
         assert!(!chunk_spool_path(&cfg.spool_dir, cancelled.id).exists());
+    }
+
+    struct RoutedEmbedder {
+        cfg: ProviderConfig,
+        calls: AtomicUsize,
+        fail_until_probe: AtomicUsize,
+        probe_count: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl EmbeddingClient for RoutedEmbedder {
+        fn config(&self) -> &ProviderConfig {
+            &self.cfg
+        }
+
+        async fn embed_documents(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            let gate = self.fail_until_probe.load(Ordering::SeqCst);
+            if gate > 0 && self.probe_count.load(Ordering::SeqCst) < gate {
+                return Err(ZimtoniteError::EmbeddingUnavailable(format!(
+                    "{} offline",
+                    self.cfg.base_url
+                )));
+            }
+            let dims = self.cfg.dimensions as usize;
+            Ok(texts
+                .iter()
+                .enumerate()
+                .map(|(i, _)| {
+                    let mut v = vec![0.0_f32; dims];
+                    v[(call + i) % dims] = 1.0;
+                    v
+                })
+                .collect())
+        }
+
+        async fn embed_query(&self, _query: &str) -> Result<Vec<f32>> {
+            let mut v = vec![0.0_f32; self.cfg.dimensions as usize];
+            v[0] = 1.0;
+            Ok(v)
+        }
+
+        async fn test_connection(&self) -> Result<ProviderTestResult> {
+            let p = self.probe_count.fetch_add(1, Ordering::SeqCst) + 1;
+            let gate = self.fail_until_probe.load(Ordering::SeqCst);
+            if gate > 0 && p < gate {
+                return Err(ZimtoniteError::EmbeddingUnavailable(format!(
+                    "{} still offline (probe {p})",
+                    self.cfg.base_url
+                )));
+            }
+            Ok(ProviderTestResult {
+                reachable: true,
+                model: self.cfg.model.clone(),
+                dimensions: self.cfg.dimensions,
+                latency_ms: 1,
+            })
+        }
+    }
+
+    struct MultiUrlFactory {
+        clients: Mutex<HashMap<String, Arc<RoutedEmbedder>>>,
+    }
+
+    #[async_trait]
+    impl EmbedderFactory for MultiUrlFactory {
+        async fn create_client(&self, config: &ProviderConfig) -> Result<Arc<dyn EmbeddingClient>> {
+            let client = self
+                .clients
+                .lock()
+                .expect("lock")
+                .get(&config.base_url)
+                .cloned()
+                .ok_or_else(|| {
+                    ZimtoniteError::Config(format!("unexpected endpoint {}", config.base_url))
+                })?;
+            Ok(client)
+        }
+    }
+
+    #[tokio::test]
+    async fn distributes_batches_across_multiple_healthy_endpoints() {
+        let dir = TempDir::new().expect("temp dir");
+        let cfg = Config::with_data_dir(dir.path()).expect("cfg");
+        let mut prov = test_provider(false);
+        let url_a = "http://batch-a.lan:11435/v1".to_string();
+        let url_b = "http://batch-b.lan:11435/v1".to_string();
+        prov.batch_urls = vec![url_a.clone(), url_b.clone()];
+
+        let ep_a = Arc::new(RoutedEmbedder {
+            cfg: prov.with_base_url(url_a.clone()),
+            calls: AtomicUsize::new(0),
+            fail_until_probe: AtomicUsize::new(0),
+            probe_count: AtomicUsize::new(0),
+        });
+        let ep_b = Arc::new(RoutedEmbedder {
+            cfg: prov.with_base_url(url_b.clone()),
+            calls: AtomicUsize::new(0),
+            fail_until_probe: AtomicUsize::new(0),
+            probe_count: AtomicUsize::new(0),
+        });
+        let mut map = HashMap::new();
+        map.insert(url_a, ep_a.clone());
+        map.insert(url_b, ep_b.clone());
+
+        let stores = MemStores::new(test_book(), Some(prov));
+        let runner = JobRunner::new(
+            cfg.clone(),
+            stores.clone(),
+            stores.clone(),
+            stores.clone(),
+            Arc::new(MultiUrlFactory {
+                clients: Mutex::new(map),
+            }),
+            JobRunnerOptions {
+                initial_embed_batch_size: 1,
+                max_embed_batch_size: 1,
+                base_backoff_ms: 1,
+                ..Default::default()
+            },
+        );
+        let (_ctrl, token) = JobControl::new();
+        let job = runner
+            .run("test_wiki", Some("prov-1"), test_source(6), token)
+            .await
+            .expect("multi-endpoint job completes");
+        assert_eq!(job.status, JobStatus::Completed);
+        assert_eq!(stores.get_book_by_id(1).index_status, IndexStatus::Semantic);
+        assert!(ep_a.calls.load(Ordering::SeqCst) >= 2);
+        assert!(ep_b.calls.load(Ordering::SeqCst) >= 2);
+
+        let vec_idx = VectorBookIndex::load(
+            &book_index_dir(&cfg.indexes_dir, "test_wiki").join(VECTORS_FILENAME),
+            NormalizationKind::L2,
+        )
+        .expect("load vectors");
+        assert_eq!(vec_idx.len(), 6);
+    }
+
+    #[tokio::test]
+    async fn fails_over_when_one_batch_endpoint_is_down() {
+        let dir = TempDir::new().expect("temp dir");
+        let cfg = Config::with_data_dir(dir.path()).expect("cfg");
+        let mut prov = test_provider(false);
+        let url_a = "http://batch-a.lan:11435/v1".to_string();
+        let url_b = "http://batch-b.lan:11435/v1".to_string();
+        prov.batch_urls = vec![url_a.clone(), url_b.clone()];
+
+        let ep_a = Arc::new(RoutedEmbedder {
+            cfg: prov.with_base_url(url_a.clone()),
+            calls: AtomicUsize::new(0),
+            fail_until_probe: AtomicUsize::new(100),
+            probe_count: AtomicUsize::new(0),
+        });
+        let ep_b = Arc::new(RoutedEmbedder {
+            cfg: prov.with_base_url(url_b.clone()),
+            calls: AtomicUsize::new(0),
+            fail_until_probe: AtomicUsize::new(0),
+            probe_count: AtomicUsize::new(0),
+        });
+        let mut map = HashMap::new();
+        map.insert(url_a, ep_a.clone());
+        map.insert(url_b, ep_b.clone());
+
+        let stores = MemStores::new(test_book(), Some(prov));
+        let runner = JobRunner::new(
+            cfg.clone(),
+            stores.clone(),
+            stores.clone(),
+            stores.clone(),
+            Arc::new(MultiUrlFactory {
+                clients: Mutex::new(map),
+            }),
+            JobRunnerOptions {
+                initial_embed_batch_size: 2,
+                max_embed_batch_size: 2,
+                base_backoff_ms: 1,
+                batch_probe_interval: Duration::from_secs(60),
+                ..Default::default()
+            },
+        );
+        let (_ctrl, token) = JobControl::new();
+        let job = runner
+            .run("test_wiki", Some("prov-1"), test_source(6), token)
+            .await
+            .expect("failover job completes");
+        assert_eq!(job.status, JobStatus::Completed);
+        assert_eq!(ep_a.calls.load(Ordering::SeqCst), 1);
+        assert!(ep_b.calls.load(Ordering::SeqCst) >= 3);
+        assert_eq!(stores.get_book_by_id(1).index_status, IndexStatus::Semantic);
+    }
+
+    #[tokio::test]
+    async fn waits_and_recovers_when_all_batch_endpoints_are_temporarily_down() {
+        let dir = TempDir::new().expect("temp dir");
+        let cfg = Config::with_data_dir(dir.path()).expect("cfg");
+        let mut prov = test_provider(false);
+        let url_a = "http://on-demand-gpu.lan:11435/v1".to_string();
+        prov.batch_urls = vec![url_a.clone()];
+
+        // Fails initial embed + first probe, then comes online on probe #2.
+        let ep_a = Arc::new(RoutedEmbedder {
+            cfg: prov.with_base_url(url_a.clone()),
+            calls: AtomicUsize::new(0),
+            fail_until_probe: AtomicUsize::new(2),
+            probe_count: AtomicUsize::new(0),
+        });
+        let mut map = HashMap::new();
+        map.insert(url_a, ep_a.clone());
+
+        let stores = MemStores::new(test_book(), Some(prov));
+        let runner = JobRunner::new(
+            cfg.clone(),
+            stores.clone(),
+            stores.clone(),
+            stores.clone(),
+            Arc::new(MultiUrlFactory {
+                clients: Mutex::new(map),
+            }),
+            JobRunnerOptions {
+                initial_embed_batch_size: 2,
+                max_embed_batch_size: 2,
+                base_backoff_ms: 1,
+                batch_probe_interval: Duration::from_millis(15),
+                max_unavailable_probe_rounds: None,
+                ..Default::default()
+            },
+        );
+        let (_ctrl, token) = JobControl::new();
+        let job = runner
+            .run("test_wiki", Some("prov-1"), test_source(4), token)
+            .await
+            .expect("recovers when endpoint comes online");
+        assert_eq!(job.status, JobStatus::Completed);
+        assert!(ep_a.probe_count.load(Ordering::SeqCst) >= 2);
+        assert_eq!(stores.get_book_by_id(1).index_status, IndexStatus::Semantic);
+    }
+
+    #[tokio::test]
+    async fn cancels_cleanly_while_waiting_for_down_batch_endpoints() {
+        let dir = TempDir::new().expect("temp dir");
+        let cfg = Config::with_data_dir(dir.path()).expect("cfg");
+        let mut prov = test_provider(false);
+        let url_a = "http://sleeping-gpu.lan:11435/v1".to_string();
+        prov.batch_urls = vec![url_a.clone()];
+
+        let ep_a = Arc::new(RoutedEmbedder {
+            cfg: prov.with_base_url(url_a.clone()),
+            calls: AtomicUsize::new(0),
+            fail_until_probe: AtomicUsize::new(999),
+            probe_count: AtomicUsize::new(0),
+        });
+        let mut map = HashMap::new();
+        map.insert(url_a, ep_a);
+
+        let stores = MemStores::new(test_book(), Some(prov));
+        let runner = JobRunner::new(
+            cfg.clone(),
+            stores.clone(),
+            stores.clone(),
+            stores.clone(),
+            Arc::new(MultiUrlFactory {
+                clients: Mutex::new(map),
+            }),
+            JobRunnerOptions {
+                initial_embed_batch_size: 2,
+                max_embed_batch_size: 2,
+                base_backoff_ms: 1,
+                batch_probe_interval: Duration::from_secs(30),
+                max_unavailable_probe_rounds: None,
+                ..Default::default()
+            },
+        );
+        let (ctrl, token) = JobControl::new();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            ctrl.cancel();
+        });
+
+        let job = runner
+            .run("test_wiki", Some("prov-1"), test_source(4), token)
+            .await
+            .expect("cancels cleanly during wait");
+        assert_eq!(job.status, JobStatus::Cancelled);
+        assert!(!chunk_spool_path(&cfg.spool_dir, job.id).exists());
     }
 }
