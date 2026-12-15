@@ -15,7 +15,7 @@ use tokio::sync::{broadcast, Mutex, RwLock};
 use uuid::Uuid;
 
 use crate::chunker::{
-    chunk_article, estimate_tokens,
+    book_salt_from_zim_uuid, chunk_article, chunk_article_for_zim, estimate_tokens,
     html::{parse_and_merge_sections, ParsedSection},
     is_non_article_namespace, reextract_from_sections,
 };
@@ -182,7 +182,7 @@ impl ChunkSource for ZimChunkSource {
         }))
     }
 
-    fn extract_chunks(&self, book_id: u32, entry_idx: u32) -> Result<Vec<ExtractedChunk>> {
+    fn extract_chunks(&self, _book_id: u32, entry_idx: u32) -> Result<Vec<ExtractedChunk>> {
         let Some(entry) = self.archive.get_entry_by_idx(entry_idx)? else {
             return Ok(Vec::new());
         };
@@ -203,7 +203,7 @@ impl ChunkSource for ZimChunkSource {
             entry.url.replace('_', " ")
         };
         let html = String::from_utf8_lossy(&entry.data);
-        chunk_article(book_id, entry_idx, &title, &html)
+        chunk_article_for_zim(self.zim_uuid(), entry_idx, &title, &html)
     }
 }
 
@@ -1960,8 +1960,19 @@ impl McpBackend for AppRuntime {
                     entry.url.replace('_', " ")
                 };
                 let html = String::from_utf8_lossy(&entry.data);
-                let chunks = chunk_article(book_clone.id, pointer.entry_idx, &title, &html)?;
-                let Some(pos) = chunks.iter().position(|c| c.pointer.chunk_id == chunk_id) else {
+                let mut chunks =
+                    chunk_article_for_zim(&book_clone.uuid, pointer.entry_idx, &title, &html)?;
+                let mut pos_opt = chunks.iter().position(|c| c.pointer.chunk_id == chunk_id);
+                if pos_opt.is_none() && pointer.book_id != book_salt_from_zim_uuid(&book_clone.uuid)
+                {
+                    // Legacy v1 compatibility where `chunk_id` was salted by `pointer.book_id`.
+                    let legacy = chunk_article(pointer.book_id, pointer.entry_idx, &title, &html)?;
+                    if let Some(p) = legacy.iter().position(|c| c.pointer.chunk_id == chunk_id) {
+                        chunks = legacy;
+                        pos_opt = Some(p);
+                    }
+                }
+                let Some(pos) = pos_opt else {
                     return Ok(None);
                 };
 

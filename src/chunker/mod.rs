@@ -22,6 +22,18 @@ pub fn hash_chunk_text(text: &str) -> u64 {
     xxh64(text.as_bytes(), 0)
 }
 
+/// Derives a deterministic, machine-independent 32-bit salt from `zim_uuid`
+/// so exported chunk IDs stay identical across SQLite instances.
+pub fn book_salt_from_zim_uuid(zim_uuid: &str) -> u32 {
+    let h = xxh64(zim_uuid.as_bytes(), 0);
+    let folded = (h ^ (h >> 32)) as u32;
+    if folded == 0 {
+        1
+    } else {
+        folded
+    }
+}
+
 /// Derives a stable 64-bit `chunk_id` from a chunk's structural coordinates.
 pub fn derive_chunk_id(
     book_id: u32,
@@ -97,6 +109,16 @@ fn resolve_redirect_idx(archive: &ZimArchive, start_idx: u32) -> Result<Option<u
         }
     }
     Ok(None)
+}
+
+/// Deterministically parses article HTML using a portable salt derived from `zim_uuid`.
+pub fn chunk_article_for_zim(
+    zim_uuid: &str,
+    entry_idx: u32,
+    title: &str,
+    html: &str,
+) -> Result<Vec<ExtractedChunk>> {
+    chunk_article(book_salt_from_zim_uuid(zim_uuid), entry_idx, title, html)
 }
 
 /// Deterministically parses article HTML into section/lead/infobox/table chunks.
@@ -631,5 +653,18 @@ mod tests {
                 "noise leaked into chunks: {noise}"
             );
         }
+    }
+
+    #[test]
+    fn chunk_article_for_zim_is_portable_across_instances() {
+        let html =
+            "<html><body><p>Alpha paragraph for deterministic portable hashing.</p></body></html>";
+        let a1 = chunk_article_for_zim("zim-uuid-alpha", 42, "Alpha", html).unwrap();
+        let a2 = chunk_article_for_zim("zim-uuid-alpha", 42, "Alpha", html).unwrap();
+        let b1 = chunk_article_for_zim("zim-uuid-beta", 42, "Alpha", html).unwrap();
+
+        assert_eq!(a1.len(), 1);
+        assert_eq!(a1[0].pointer.chunk_id, a2[0].pointer.chunk_id);
+        assert_ne!(a1[0].pointer.chunk_id, b1[0].pointer.chunk_id);
     }
 }

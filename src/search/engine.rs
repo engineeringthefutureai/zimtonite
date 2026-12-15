@@ -581,14 +581,14 @@ fn cap_per_article(
     max_per_article: usize,
     k: usize,
 ) -> Vec<FusedCandidate> {
-    let mut per_article: HashMap<(u32, u32), usize> = HashMap::new();
+    let mut per_article: HashMap<(usize, u32), usize> = HashMap::new();
     let mut selected = Vec::with_capacity(k);
 
     for cand in candidates {
         if selected.len() >= k {
             break;
         }
-        let key = (cand.pointer.book_id, cand.pointer.entry_idx);
+        let key = (cand.book_idx, cand.pointer.entry_idx);
         let count = per_article.entry(key).or_insert(0);
         if *count >= max_per_article {
             continue;
