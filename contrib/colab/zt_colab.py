@@ -175,6 +175,9 @@ print('ZTJSON:' + json.dumps({'exit': p.returncode}), flush=True)
 
 # Re-attaches a busy execution to an already running worker (after the local
 # `colab exec` client of LAUNCH exited, e.g. on a dropped connection).
+# Compute units per hour measured on Colab Pro (2026-12); G4 is a third-party estimate.
+GPU_UNITS_PER_HOUR = {"T4": 1.32, "L4": 2.73, "A100": 9.59, "G4": 10.0, "H100": 15.0}
+
 ACTIVE_STATES = {"starting", "installing", "loading_model", "parity", "waiting_input", "embedding"}
 
 HOLD = """
@@ -678,7 +681,12 @@ def cmd_run(args) -> int:
                             "finishing current shard")
                         floor_hit = True
                 last_usage = now
-            if not balance_known or spent <= 0:
+            if _LANE:
+                # Parallel lanes share one balance: cap this lane by its own
+                # session time at its GPU's rate (--min-balance guards the total).
+                lane_rate = GPU_UNITS_PER_HOUR.get(args.gpu.upper(), args.assume_rate)
+                spent = (now - provisioned) / 3600 * lane_rate
+            elif not balance_known or spent <= 0:
                 spent = (now - provisioned) / 3600 * (rate or args.assume_rate)
             if (spent >= args.max_units or floor_hit) and not stop_requested:
                 if not floor_hit:
