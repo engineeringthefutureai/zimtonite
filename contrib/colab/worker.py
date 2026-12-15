@@ -311,6 +311,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--parity-min", type=float, default=0.99)
     ap.add_argument("--allow-no-parity", action="store_true")
     ap.add_argument("--idle-exit-mins", type=float, default=15.0)
+    ap.add_argument("--progress-chunks", type=int, default=8192,
+                    help="chunks per encode call between status updates")
     ap.add_argument("--fake", action="store_true", help="hash vectors, no torch (tests)")
     ap.add_argument("--fake-full-dims", type=int, default=768)
     args = ap.parse_args(argv)
@@ -396,7 +398,31 @@ def main(argv: list[str] | None = None) -> int:
             ids, prompts = read_chunk_shard(chunks_path)
             if len(ids) != int(shard["chunks_count"]):
                 raise RuntimeError(f"shard {idx}: {len(ids)} chunks, manifest says {shard['chunks_count']}")
-            vectors, tokens, splits = embed_prompts(backend, prompts, dims, doc_prefix)
+            # Sort the whole shard by length once (minimal padding), then embed in
+            # slices so status.json shows live progress inside long shards.
+            order = sorted(range(len(prompts)), key=lambda i: len(prompts[i]))
+            ids = [ids[i] for i in order]
+            prompts = [prompts[i] for i in order]
+            parts, tokens, splits = [], 0, 0
+            step = max(1, args.progress_chunks)
+            for start in range(0, len(prompts), step):
+                part, part_tokens, part_splits = embed_prompts(
+                    backend, prompts[start:start + step], dims, doc_prefix
+                )
+                parts.append(part)
+                tokens += part_tokens
+                splits += part_splits
+                elapsed = time.time() - started
+                status.update(
+                    shard_chunks_done=min(start + step, len(prompts)),
+                    shard_chunks_total=len(prompts),
+                    shard_tokens_done=tokens,
+                    live_tok_per_s=(total_tokens + tokens) / (total_secs + elapsed) if elapsed else 0.0,
+                )
+            if np is not None:
+                vectors = np.concatenate(parts) if parts else np.zeros((0, dims), dtype=np.float32)
+            else:
+                vectors = [v for part in parts for v in part]
             payload = zstd_compress(encode_vector_shard(ids, vectors, dims))
             secs = time.time() - started
 

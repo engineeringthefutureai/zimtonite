@@ -103,8 +103,9 @@ class DriverTest(unittest.TestCase):
     def test_full_run_retries_gpu_embeds_all_and_stops_vm(self):
         os.environ["FAKE_COLAB_FAIL_NEW"] = "1"
         manifest = make_export(self.export)
-        self.assertEqual(self.run_driver(), 0, self.output)
+        self.assertEqual(self.run_driver("--progress-secs", "0"), 0, self.output)
         self.assertIn("zimtonite index test_book --external-embed", self.output)
+        self.assertRegex(self.output, r"\[\d/3 shards\] \| worker ")
         self.assert_vectors_match_chunks(manifest)
         names = [c[0] for c in self.calls()]
         self.assertEqual(names.count("new"), 2, "retried after pool exhaustion")
@@ -150,7 +151,40 @@ class DriverTest(unittest.TestCase):
         self.assertEqual(found, self.export)
 
 
+class ProgressLineTest(unittest.TestCase):
+    def test_progress_line_shows_shard_progress_rate_and_eta(self):
+        shards = {0: {"tokens_estimated": 1000}, 1: {"tokens_estimated": 1000}}
+        st = {"state": "embedding", "current_shard": 1, "shard_chunks_done": 8192,
+              "shard_chunks_total": 20000, "shard_tokens_done": 500, "live_tok_per_s": 100.0}
+        line = zt_colab.progress_line(st, shards, {0}, 1.25, __import__("time").time() - 120)
+        self.assertIn("[1/2 shards]", line)
+        self.assertIn("shard 1: 8,192/20,000 chunks", line)
+        self.assertIn("100 tok/s", line)
+        self.assertIn("~1.2 units", line)
+        self.assertIn("ETA ~0 min", line)
+
+
 class WorkerTest(unittest.TestCase):
+    def test_worker_reports_in_shard_progress(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = make_export(root / "export", shards=1, per_shard=5)
+            (root / "manifest.json").write_text(json.dumps(manifest))
+            (root / "todo.json").write_text(json.dumps({"shards": [0]}))
+            (root / "in").mkdir()
+            src = root / "export" / "chunks_0000.jsonl.zst"
+            (root / "in" / src.name).write_bytes(src.read_bytes())
+            (root / "in" / "chunks_0000.ready").write_text(worker.sha256_file(str(src)))
+            code = worker.main(["--root", str(root), "--fake", "--progress-chunks", "2"])
+            status = json.loads((root / "status.json").read_text())
+            self.assertEqual(code, 0, status)
+            self.assertEqual(status["state"], "done")
+            self.assertEqual(status["shard_chunks_done"], 5)
+            self.assertEqual(status["shard_chunks_total"], 5)
+            data = worker.zstd_decompress((root / "out" / "vecs_0000.f16.zst").read_bytes())
+            _, ids, _ = worker.decode_vector_shard(data)
+            self.assertEqual(sorted(ids), sorted(worker.read_chunk_shard(str(src))[0]))
+
     def test_split_body_windows_cover_text(self):
         body = " ".join(f"w{i}" for i in range(400))
         parts = worker.split_body(body, 4)

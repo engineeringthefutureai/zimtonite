@@ -256,6 +256,25 @@ def fmt_hours(secs: float) -> str:
     return f"{secs / 3600:.1f} h" if secs >= 3600 else f"{secs / 60:.0f} min"
 
 
+def progress_line(st: dict, shards: dict, done: set, spent: float, provisioned: float) -> str:
+    """One-line live progress: current shard, throughput, budget, ETA."""
+    state = st.get("state", "?")
+    cur = st.get("current_shard")
+    tps = st.get("live_tok_per_s") or st.get("tok_per_s") or 0.0
+    parts = [f"[{len(done)}/{len(shards)} shards]", f"worker {state}"]
+    remaining = sum(s["tokens_estimated"] for i, s in shards.items() if i not in done)
+    if state == "embedding" and cur is not None and st.get("shard_chunks_total"):
+        parts.append(f"shard {cur}: {st.get('shard_chunks_done', 0):,}/{st['shard_chunks_total']:,} chunks")
+        remaining = max(0, remaining - int(st.get("shard_tokens_done", 0)))
+    if tps:
+        parts.append(f"{tps:,.0f} tok/s")
+    parts.append(f"~{spent:.1f} units")
+    parts.append(f"up {fmt_hours(time.time() - provisioned)}")
+    if tps and remaining:
+        parts.append(f"ETA ~{fmt_hours(remaining / tps)}")
+    return " | ".join(parts)
+
+
 class _Terminate(Exception):
     pass
 
@@ -492,10 +511,8 @@ def cmd_run(args) -> int:
             if spent >= args.max_units * 1.15:
                 log("hard budget cap exceeded; stopping now")
                 break
-            if now - last_print >= 300:
-                log(f"worker {state_name}: shard {st.get('current_shard')} | "
-                    f"{st.get('tok_per_s', 0):,.0f} tok/s | ~{spent:.1f} units spent | "
-                    f"{len(done)}/{len(shards)} shards")
+            if now - last_print >= args.progress_secs:
+                log(progress_line(st, shards, done, spent, provisioned))
                 last_print = now
             time.sleep(args.poll)
     except (KeyboardInterrupt, _Terminate):
@@ -549,11 +566,12 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--parity-min", type=float, default=0.99)
     run.add_argument("--allow-no-parity", action="store_true")
     run.add_argument("--ahead", type=int, default=3, help="shards uploaded ahead of the GPU")
-    run.add_argument("--poll", type=float, default=30.0, help="seconds between status polls")
+    run.add_argument("--poll", type=float, default=15.0, help="seconds between status polls")
     run.add_argument("--usage-secs", type=float, default=300.0)
     run.add_argument("--wait-gpu-mins", type=float, default=30.0)
     run.add_argument("--retry-secs", type=float, default=120.0)
     run.add_argument("--idle-exit-mins", type=float, default=15.0)
+    run.add_argument("--progress-secs", type=float, default=30.0, help="seconds between progress lines")
     run.add_argument("--assume-tps", type=int, default=80_000, help="tokens/s for estimates")
     run.add_argument("--assume-rate", type=float, default=10.0, help="units/hour when unknown")
     run.add_argument("--pip", nargs="+", default=["sentence-transformers>=5", "zstandard"])

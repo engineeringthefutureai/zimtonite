@@ -59,6 +59,7 @@ endpoint serves; the parity gate catches mismatches.
 | `--wait-gpu-mins` | `30` | How long to retry when the GPU pool is empty |
 | `--batch-size` | `256` | sentence-transformers batch size |
 | `--allow-no-parity` | off | Embed even if the export has no reference samples |
+| `--progress-secs` | `30` | Interval of the live progress line (shard, chunks, tok/s, units, ETA) |
 | `--keep` | off | Leave the VM running at the end (debugging) |
 
 Other commands:
