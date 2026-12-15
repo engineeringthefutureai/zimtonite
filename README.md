@@ -21,11 +21,11 @@ Zimtonite is a self-contained binary that replaces `kiwix-serve` for self-hoster
 - **Single static Rust binary:** Embedded storage with `Tantivy` (BM25 keyword index), `usearch` (HNSW vector index), and `SQLite` (library catalog, jobs, settings). No Python runtime, external database server, or JavaScript build step.
 - **Built-in ZIM content server:** Serves articles, images, and media directly over `kiwix-serve`-compatible `/content/{book}/{path}` routes with HTTP range requests, memory-mapped ZIM files, and an LRU cluster cache.
 - **Section-level hybrid search:** Fuses dense vector similarity (`usearch`), BM25 (`Tantivy`), and exact/redirect title matches using reciprocal rank fusion (`k = 60`). Reading and keyword search continue working automatically if the embedding server is unavailable.
-- **Pointer-only index:** Stores structural pointers into the ZIM (`chunk_id`, `book_id`, `entry_idx`, `section_ord`, `para_start`, `para_end`, `kind`, `tokens`, `text_hash`) rather than duplicating article text; snippets and passages are re-extracted on demand from the ZIM.
-- **External embeddings only:** Calls external HTTP embedding servers via `openai-compatible` (`/v1/embeddings` — e.g., local EmbeddingGemma 2 on llama.cpp, vLLM, TEI, or Ollama) or `gemini` (Gemini Embedding 2), with cost estimation and budget guards. Supports separating an always-on query endpoint (`base_url`) from one or more optional batch indexing endpoints (`batch_urls` / `ZIMTONITE_EMBED_BATCH_URLS` / `--batch-url`) with concurrent distribution, automatic failover, and periodic health probing (`ZIMTONITE_EMBED_BATCH_PROBE_SECS`, default 60s) when batch hosts are offline for hours or days.
-- **Unified Web UI:** Server-rendered (`axum`, `maud`, `htmx`, Server-Sent Events) covering reader views (library grid, article view with search header, search results) and admin tools (library management, resumable OPDS downloads, durable multi-stage indexing jobs with live progress, search debug view, provider testing, system metrics).
+- **Pointer-only portable index:** Stores structural pointers into the ZIM (`chunk_id`, `book_id`, `entry_idx`, `section_ord`, `para_start`, `para_end`, `kind`, `tokens`, `text_hash`) rather than duplicating article text; `chunk_id`s derive deterministically from `zim_uuid` (`chunker_version = 2`), so keyword and semantic indexes can be built independently or in parallel (`--mode keyword|semantic`), exported as `.tar.zst` bundles (`zimtonite export` / `import` or Admin UI streaming export/import), and transferred between machines.
+- **External embeddings & transparent cost:** Calls external HTTP embedding servers via `openai-compatible` (`/v1/embeddings` — e.g., local EmbeddingGemma 2 on llama.cpp, vLLM, TEI, or Ollama) or `gemini` (Gemini Embedding 2), with cost estimation, budget guards, and live OpenRouter `/api/v1/embeddings/models` pricing comparisons (with offline fallback) + token formulas. Supports separating an always-on query endpoint (`base_url`) from one or more optional batch indexing endpoints (`batch_urls` / `ZIMTONITE_EMBED_BATCH_URLS` / `--batch-url`) with concurrent distribution, automatic failover, and periodic health probing (`ZIMTONITE_EMBED_BATCH_PROBE_SECS`, default 60s) when batch hosts are offline for hours or days.
+- **Unified Web UI & Monitoring:** Server-rendered (`axum`, `maud`, `htmx`, resilient SSE with `X-Accel-Buffering: no` and `/api/jobs/{id}` polling fallback) covering reader views and admin tools (library management, bundle export/import, parallel multi-threaded keyword indexing via `--threads`/`ZIMTONITE_INDEX_THREADS`, resumable OPDS downloads, live per-job progress, provider testing, and Prometheus per-job `/metrics`).
 - **MCP server:** Exposes three tools (`search`, `read`, `sources`) over Streamable HTTP (`/mcp`) and stdio via `rmcp`, keeping per-turn prompt overhead minimal.
-- **Operations & CLI:** Designed around `zimtonite serve`, `zimtonite index <book>`, and `zimtonite eval`, plus a Prometheus `/metrics` endpoint.
+- **Operations & CLI:** Built around `zimtonite serve`, `zimtonite index <book> [--mode full|keyword|semantic] [--threads N]`, `zimtonite export <book> -o <file.tar.zst>`, `zimtonite import <file.tar.zst>`, and `zimtonite eval`, plus `/metrics` and `/api/jobs/{id}`.
 
 ## Architecture
 
@@ -93,8 +93,17 @@ docker run -d --name zimtonite \
 Run headless indexing or evaluation with the same image:
 
 ```bash
+# Build keyword index on a fast CPU box (parallel threads), export .tar.zst, and import elsewhere
 docker run --rm -v /path/to/data:/data ghcr.io/<org>/zimtonite:latest \
-  index <book> --provider default-openai \
+  index <book> --mode keyword --threads 8
+docker run --rm -v /path/to/data:/data ghcr.io/<org>/zimtonite:latest \
+  export <book> -o /data/<book>-keyword.tar.zst --parts keyword
+docker run --rm -v /path/to/target-data:/data ghcr.io/<org>/zimtonite:latest \
+  import /data/<book>-keyword.tar.zst
+
+# Run semantic embedding directly from ZIM in parallel or separately on GPU endpoints
+docker run --rm -v /path/to/data:/data ghcr.io/<org>/zimtonite:latest \
+  index <book> --mode semantic --provider default-openai \
   --batch-url http://gpu-node-1:11434/v1 --batch-url http://gpu-node-2:11434/v1 \
   --batch-probe-secs 60
 

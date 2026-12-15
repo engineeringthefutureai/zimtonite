@@ -69,13 +69,14 @@ Indexing runs as a durable background job per book, with named stages, checkpoin
 | 4. Vector index | Builds the usearch HNSW index from the vectors | Vectors | The start of the stage |
 | 5. Verify and activate | Runs sample queries, checks the manifest, switches the book over atomically, deletes the spool | Steps | The start of the stage |
 
-- **Usable early.** Keyword search for a book goes live when stage 2 finishes. Semantic search turns on after stage 5, so a book is searchable long before its embeddings are done.
-- **Live progress.** For each stage: done and total, rate as a moving average, ETA, tokens sent, spend so far for cloud providers, and counts of errors and retries. Updates stream to the UI over Server-Sent Events.
+- **Usable early & decoupled modes.** Keyword search for a book goes live when stage 2 finishes. Jobs can also be launched independently in `full`, `keyword`, or `semantic` modes (`--mode` or Admin Library selector) and run concurrently for the same book (e.g., building Tantivy on a fast CPU host in parallel with direct ZIM-to-embedding semantic indexing on GPU nodes).
+- **Live progress & resilient monitoring.** For each stage: done and total (with 1-decimal percentage), articles/chunks processed, tokens processed and estimated, elapsed time, throughput EMA rate, human-readable ETA, spend and live OpenRouter cost equivalent, and counts of errors and retries. Updates stream over Server-Sent Events (`X-Accel-Buffering: no`, lag-tolerant relay) with automatic `/api/jobs/{id}` polling fallback and active-job Prometheus gauges on `/metrics`.
+- **Parallel Stage 2 extraction.** Stage 2 chunk extraction runs across multiple worker threads (`--threads` / `ZIMTONITE_INDEX_THREADS`) on `spawn_blocking` and commits larger Tantivy batches (`2,500` articles, `128 MiB` writer heap).
 - **Durable.** Job state and checkpoints live in SQLite. After a restart the job resumes. Jobs can be paused, resumed and cancelled.
 - **Backpressure & multi-endpoint batch pool.** Concurrent dispatch across all healthy batch endpoints configured for the provider, adaptive batch sizing, and immediate failover if a node goes offline. When all batch endpoints are unavailable (e.g., on-demand GPU hosts powered down for hours or days), the job waits while staying responsive to pause/cancel and periodically probes down endpoints (`ZIMTONITE_EMBED_BATCH_PROBE_SECS` / `--batch-probe-secs`, default 60s) until one recovers.
-- **Budget guard.** A cloud job starts only after its estimated cost is confirmed. An optional hard cap stops it.
-- **Queue and logs.** One heavy job at a time by default, with a visible queue. Each job has a log you can view and download.
-- **Headless.** `zimtonite index <book>` runs the same job from the command line against the same state, so a build started there also shows in the UI. Transient `--batch-url` (repeatable or comma-separated) and `--batch-probe-secs` flags override batch indexing URLs for that run without altering online search settings or SQLite rows.
+- **Budget guard & transparent OpenRouter equivalent.** Cloud jobs confirm estimated cost upfront with an optional hard cap, and local or keyword jobs report tokens processed alongside a live `/api/v1/embeddings/models` OpenRouter cost equivalent (with offline fallback) and the explicit formula.
+- **Queue and logs.** Heavy jobs are gated by overlapping mode on a book (`keyword` and `semantic` can run simultaneously on the same book). Each job has a log you can view and download.
+- **Headless.** `zimtonite index <book>` runs the same job from the command line against the same state, so a build started there also shows in the UI. Transient `--batch-url` (repeatable or comma-separated), `--batch-probe-secs`, `--mode`, and `--threads` flags configure batch URLs, probing cadence, stage scope, and CPU parallelism.
 
 ## Chunking and the pointer-only index
 
@@ -101,7 +102,7 @@ The unit of retrieval is a section, packed to 300–500 tokens at paragraph boun
 | `text_hash` | u64 | Detects unchanged chunks when a new snapshot arrives |
 
 - **Re-extraction.** Showing a result decompresses the entry (usually already cached), re-parses that section and takes the paragraph range. Titles, breadcrumbs and anchors come from the ZIM in the same step.
-- **Determinism.** The same chunker version must produce the same paragraphs. Each index records its chunker version, and a version change forces a reindex.
+- **Determinism.** The same chunker version (`CURRENT_CHUNKER_VERSION = 2`) produces the same paragraphs and `zim_uuid`-derived portable `chunk_id`s regardless of destination SQLite `books.id`. Each index records its chunker version, and a version change forces a reindex.
 - **Tantivy holds no text.** Chunk text is indexed for BM25 but not stored. Only the pointer fields are stored.
 
 ## Embedding providers
@@ -175,11 +176,12 @@ The MCP server exposes three tools over Streamable HTTP at `/mcp`, built on the 
 
 Zimtonite ships as one static binary, also published as a Docker image. Startup config is minimal; everything else is set in the UI and stored in SQLite.
 
-- **Command line.** `zimtonite serve` runs everything. `zimtonite index <book>` runs a job headless. `zimtonite eval` runs the benchmark.
-- **Startup config.** Bind address, data directory, optional admin password hash, and optional embedding seeding (`ZIMTONITE_EMBED_BASE_URL`, `ZIMTONITE_EMBED_BATCH_URLS`, `ZIMTONITE_EMBED_BATCH_PROBE_SECS`, `ZIMTONITE_EMBED_MODEL`, `ZIMTONITE_EMBED_DIMENSIONS`) as flags, environment variables or a small TOML file.
+- **Command line.** `zimtonite serve` runs everything. `zimtonite index <book>` runs a job headless (`--mode full|keyword|semantic`, `--threads`). `zimtonite export <book> -o <bundle.tar.zst>` and `zimtonite import <bundle.tar.zst>` package and restore verified portable index bundles across machines. `zimtonite eval` runs the benchmark.
+- **Startup config.** Bind address, data directory, optional admin password hash, `ZIMTONITE_INDEX_THREADS`, and optional embedding seeding (`ZIMTONITE_EMBED_BASE_URL`, `ZIMTONITE_EMBED_BATCH_URLS`, `ZIMTONITE_EMBED_BATCH_PROBE_SECS`, `ZIMTONITE_EMBED_MODEL`, `ZIMTONITE_EMBED_DIMENSIONS`) as flags, environment variables or a small TOML file.
+- **Portable bundles.** `.tar.zst` bundles package `bundle.json` (with `zim_uuid` & `chunker_version`), `tantivy/`, and/or `vectors.usearch` + `manifest.json`, support streaming download/upload in the Admin Library UI, and merge split `keyword` + `semantic` imports without clobbering the other half.
 - **Data directory.** `zims/`, `indexes/<book>/` (Tantivy, usearch, manifest), `spool/` (temporary, during builds) and `zimtonite.db` (SQLite).
 - **Storage.** Keep indexes on SSD. Nearest-neighbor search makes random reads, and HDDs miss the latency target.
-- **Metrics.** A Prometheus `/metrics` endpoint covering request latencies, job progress and embedding-server errors.
+- **Metrics.** A Prometheus `/metrics` endpoint covering request latencies, active job progress (`zimtonite_job_items_done`, `zimtonite_job_chunks_processed`, `zimtonite_job_tokens_processed`), and embedding-server errors.
 - **Backups.** Indexes can be rebuilt from the ZIMs. Back up `zimtonite.db` alone.
 
 | Item (English Wikipedia, about 18M chunks) | Approximate size | When |
