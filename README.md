@@ -26,6 +26,7 @@ Zimtonite is a self-contained binary that replaces `kiwix-serve` for self-hoster
 - **Unified Web UI & Monitoring:** Server-rendered (`axum`, `maud`, `htmx`, resilient SSE with `X-Accel-Buffering: no` and `/api/jobs/{id}` polling fallback) covering reader views and admin tools (library management, bundle export/import, parallel multi-threaded keyword indexing via `--threads`/`ZIMTONITE_INDEX_THREADS`, resumable OPDS downloads, live per-job progress, provider testing, and Prometheus per-job `/metrics`).
 - **MCP server:** Exposes three tools (`search`, `read`, `sources`) over Streamable HTTP (`/mcp`) and stdio via `rmcp`, keeping per-turn prompt overhead minimal.
 - **Operations & CLI:** Built around `zimtonite serve`, `zimtonite index <book> [--mode full|keyword|semantic] [--threads N]`, `zimtonite export <book> -o <file.tar.zst>`, `zimtonite import <file.tar.zst>`, and `zimtonite eval`, plus `/metrics` and `/api/jobs/{id}`.
+- **Offline GPU embedding on Google Colab:** `zimtonite index <book> --external-embed` exports prompt shards and pauses; [`contrib/colab/embed-book.sh`](contrib/colab/README.md) runs them on a Colab GPU through the official `colab` CLI (no notebook, SSH, or tunnel), with a cosine parity gate against your online endpoint, a compute-unit budget, and resumable shards, then ingests and activates the vectors.
 
 ## Architecture
 
@@ -48,6 +49,7 @@ flowchart LR
 
 - [docs/initial-design.md](docs/initial-design.md) — Architecture, chunking, indexing pipeline, search design, UI areas, MCP tools, evaluation plan, and open questions.
 - [docs/content-preprocessing.md](docs/content-preprocessing.md) — Page/namespace filtering, main-article DOM extraction, stripped chrome rules, and pointer-only determinism.
+- [docs/colab-offline-indexing.md](docs/colab-offline-indexing.md) — Offloading Stage 3 embedding to Google Colab GPUs ([operator guide](contrib/colab/README.md)).
 - [docs/mockups/README.md](docs/mockups/README.md) — UI design system ([design-system.md](docs/mockups/design-system.md)) and static HTML mockups for reader and admin screens.
 - [AGENTS.md](AGENTS.md) — Architectural invariants, conventions, and engineering guidelines for contributors and coding agents.
 

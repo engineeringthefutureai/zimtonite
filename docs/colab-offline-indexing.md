@@ -4,9 +4,11 @@ Design for offloading Stage 3 (embedding) of large ZIM archives, such as full
 English Wikipedia, to a transient Google Colab GPU runtime. The operator runs
 one command; no notebook, browser session, SSH, or HTTP tunnel is involved.
 
-Status: implemented (`zimtonite index --external-embed`, `contrib/colab/`).
-Phase 0 throughput/parity measurements on real Colab hardware are still
-pending; numbers below marked *estimate* must be replaced with measured values.
+Status: implemented (`zimtonite index --external-embed`, `contrib/colab/`) and
+tested end to end locally against the real 100-article ZIM using a fake
+`colab` CLI and hash embeddings. Phase 0 throughput and parity measurements on
+real Colab hardware are still pending; replace numbers marked *estimate* with
+measured values. Operator guide: [contrib/colab/README.md](../contrib/colab/README.md).
 
 ---
 
@@ -89,7 +91,7 @@ Stage 3 is then replaced by the *external embed* path:
      `doc_prefix + format_chunk_for_embedding(record)`. The Colab worker is
      therefore format-agnostic and never re-implements title/prefix rules.
    - Default shard size: `--external-shard-chunks 200000` (~60 MB in,
-     ~100 MB of vectors out). Small shards keep `colab upload`/`download`
+     ~100 MB of vectors out; ~120 MB in at ~500 tokens/chunk). Small shards keep `colab upload`/`download`
      reliable and lose little work when a runtime is reclaimed.
    - **Reference samples for parity:** 32 prompts spread across the spool are
      embedded through the provider's **online** `base_url` (the endpoint that
@@ -104,7 +106,10 @@ Stage 3 is then replaced by the *external embed* path:
    Keyword search keeps working while paused.
 
 The flag is persisted in the job checkpoint (`external_embed: true`), so a later
-resume (CLI or admin UI) does not silently fall back to HTTP embedding.
+resume (CLI or admin UI) does not silently fall back to HTTP embedding. When
+no resumable job exists and the active index already matches the ZIM,
+chunker, and provider, `--external-embed` refuses to start a new build
+unless `--reindex` is passed, so an accidental rerun cannot cost GPU hours.
 
 Only the `openai-compatible` adapter is accepted: the Gemini model cannot run
 on Colab.
