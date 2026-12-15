@@ -117,6 +117,25 @@ class Colab:
                 return json.loads(line[len(JSON_TAG):])
         raise ColabError(f"no result from remote exec: {proc.stdout[-500:]} {proc.stderr[-500:]}")
 
+    def exec_background(self, code: str, log_path: Path) -> subprocess.Popen:
+        """Starts a long-running kernel execution and returns the local CLI process.
+
+        Colab keeps a session alive only while its kernel is active, so the
+        worker runs inside a kernel execution instead of fully detached.
+        ``--timeout 0`` disables the CLI's idle-output limit.
+        """
+        fd, path = tempfile.mkstemp(suffix=".py")
+        with os.fdopen(fd, "w") as fh:
+            fh.write(REMOTE_PRELUDE + code)
+        cmd = self.exe + ["exec", *self.s(), "-f", path, "--timeout", "0"]
+        if self.verbose:
+            log("$ " + " ".join(shlex.quote(c) for c in cmd))
+        out = open(log_path, "ab")
+        proc = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        out.close()
+        proc.script_path = path  # type: ignore[attr-defined]
+        return proc
+
     def usage(self) -> tuple[float | None, float | None]:
         proc = self.run(["usage"], timeout=120, check=False)
         text = proc.stdout + proc.stderr
@@ -139,12 +158,37 @@ print('ZTJSON:' + json.dumps({'ok': True, 'free_gb': __import__('shutil').disk_u
 """
 
 LAUNCH = """
+import time
 args = json.loads(WORKER_ARGS_JSON)
 logf = open(ROOT + '/worker.log', 'ab')
 p = subprocess.Popen([sys.executable, ROOT + '/worker.py', '--root', ROOT, *args],
                      stdout=logf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                      start_new_session=True, env=dict(os.environ, PYTHONUNBUFFERED='1'))
-print('ZTJSON:' + json.dumps({'pid': p.pid}))
+print('ZTJSON:' + json.dumps({'pid': p.pid}), flush=True)
+# Keep this execution (and so the kernel) busy while the worker runs: Colab
+# reclaims sessions whose kernel stays idle.
+while p.poll() is None:
+    time.sleep(60)
+    print('worker alive', time.strftime('%H:%M:%S'), flush=True)
+print('ZTJSON:' + json.dumps({'exit': p.returncode}), flush=True)
+"""
+
+# Re-attaches a busy execution to an already running worker (after the local
+# `colab exec` client of LAUNCH exited, e.g. on a dropped connection).
+ACTIVE_STATES = {"starting", "installing", "loading_model", "parity", "waiting_input", "embedding"}
+
+HOLD = """
+import time
+pid = WORKER_PID
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+while alive(pid):
+    time.sleep(60)
+    print('worker alive', time.strftime('%H:%M:%S'), flush=True)
 """
 
 # Polling goes through the Contents API (`colab download` of status.json, which
@@ -262,15 +306,20 @@ def retry(fn, what: str, attempts: int = 3, delay: float = 10.0):
     return None
 
 
-def read_remote_status(colab: "Colab", export_dir: Path) -> dict | None:
+def read_remote_status(colab: "Colab", export_dir: Path, quiet: bool = False) -> dict | None:
     """Downloads the worker's status.json via the Contents API (not the kernel)."""
     local = export_dir / lane_file("remote_status.json")
     try:
-        retry(lambda: colab.download(f"{REMOTE_ROOT}/status.json", local), "read worker status", delay=5.0)
+        if quiet:
+            colab.download(f"{REMOTE_ROOT}/status.json", local)
+        else:
+            retry(lambda: colab.download(f"{REMOTE_ROOT}/status.json", local),
+                  "read worker status", delay=5.0)
         with open(local, encoding="utf-8") as fh:
             return json.load(fh)
     except (ColabError, OSError, ValueError) as err:
-        log(f"worker status unavailable: {err}")
+        if not quiet:
+            log(f"worker status unavailable: {err}")
         return None
 
 
@@ -467,6 +516,7 @@ def cmd_run(args) -> int:
     token_tmp: Path | None = None
     token_is_temp = False
     worker_launched = False
+    holders: list[subprocess.Popen] = []
     try:
         # 1. Provision (wait for the shared GPU pool if needed).
         deadline = time.time() + args.wait_gpu_mins * 60
@@ -517,25 +567,25 @@ def cmd_run(args) -> int:
         if not args.skip_install and args.pip:
             worker_args += ["--pip", *args.pip]
         worker_launched = True
-        try:
-            pid = colab.exec_py(
-                f"WORKER_ARGS_JSON = {json.dumps(json.dumps(worker_args))}\n" + LAUNCH,
-                timeout=args.exec_timeout,
-            )["pid"]
-        except ColabError as err:
-            # The launch may have succeeded even if the exec reply was lost.
-            log(f"worker launch reply failed ({err}); checking whether it started ...")
-            st = None
-            for _ in range(6):
-                st = read_remote_status(colab, export_dir)
-                if st:
-                    break
-                time.sleep(10)
-            if not st:
-                raise
-            pid = st.get("pid")
+        kernel_log = export_dir / lane_file("kernel.log")
+        holder = colab.exec_background(
+            f"WORKER_ARGS_JSON = {json.dumps(json.dumps(worker_args))}\n" + LAUNCH, kernel_log
+        )
+        holders.append(holder)
+        pid = None
+        deadline = time.time() + max(args.exec_timeout, 120.0)
+        while pid is None and time.time() < deadline:
+            time.sleep(2)
+            st0 = read_remote_status(colab, export_dir, quiet=True)
+            if st0 and st0.get("pid"):
+                pid = int(st0["pid"])
+            elif holder.poll() is not None:
+                raise ColabError(f"worker launch exec exited ({holder.returncode}); see {kernel_log}")
+        if pid is None:
+            raise ColabError(f"worker did not start within {args.exec_timeout:.0f}s; see {kernel_log}")
         log(f"worker started (pid {pid}); pipelining {len(todo)} shards, {args.ahead} ahead")
         floor_hit = False
+        last_state = "starting"
         liveness = Liveness(args.stale_secs, grace_secs=max(args.stale_secs, 300.0))
 
         # 3. Pipeline: upload ahead, poll, download, verify.
@@ -566,9 +616,14 @@ def cmd_run(args) -> int:
                 uploaded.append(idx)
                 in_flight.append(idx)
 
+            if (holders[-1].poll() is not None and not stop_requested and len(holders) < 50
+                    and last_state in ACTIVE_STATES):
+                log(f"kernel hold exec exited ({holders[-1].returncode}); re-attaching to pid {pid}")
+                holders.append(colab.exec_background(f"WORKER_PID = {int(pid)}\n" + HOLD, kernel_log))
             st = read_remote_status(colab, export_dir)
             liveness.observe(st)
             st = st or {"state": "starting"}
+            last_state = st.get("state")
             for key, side in sorted((st.get("outputs") or {}).items(), key=lambda kv: int(kv[0])):
                 idx = int(key)
                 if idx in fetched:
@@ -650,6 +705,17 @@ def cmd_run(args) -> int:
         if worker_launched:
             fetch_worker_log(colab, export_dir)
     finally:
+        for h in holders:
+            if h.poll() is None:
+                h.terminate()
+                try:
+                    h.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    h.kill()
+            try:
+                os.unlink(h.script_path)  # type: ignore[attr-defined]
+            except OSError:
+                pass
         for sig, handler in old_handlers.items():
             signal.signal(sig, handler)
         if token_tmp and token_is_temp:
@@ -740,6 +806,11 @@ def main(argv: list[str] | None = None) -> int:
     _LANE = args.lane
     if _LANE and not re.fullmatch(r"[A-Za-z0-9_-]+", _LANE):
         raise SystemExit("--lane: use letters, digits, '-' or '_'")
+    if _LANE:
+        # Parallel CLI processes must not share session state (see `colab skill`).
+        cfg = Path.home() / ".config" / "colab-cli" / f"zt-lane-{_LANE}.json"
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        args.colab = f"{args.colab} --config {shlex.quote(str(cfg))}"
     return args.func(args)
 
 

@@ -50,6 +50,7 @@ def bump(counter: str) -> int:
 def main() -> int:
     HOME.mkdir(parents=True, exist_ok=True)
     ap = argparse.ArgumentParser()
+    ap.add_argument("--config")
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("new", "stop", "install", "upload", "download", "rm", "exec", "usage", "sessions"):
         p = sub.add_parser(name)

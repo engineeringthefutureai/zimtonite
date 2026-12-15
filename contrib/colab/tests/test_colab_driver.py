@@ -109,6 +109,9 @@ class DriverTest(unittest.TestCase):
         self.assert_vectors_match_chunks(manifest)
         names = [c[0] for c in self.calls()]
         self.assertEqual(names.count("new"), 2, "retried after pool exhaustion")
+        execs = [c for c in self.calls() if c[0] == "exec"]
+        self.assertIn(["--timeout", "0"], [c[-2:] for c in execs],
+                      "worker runs inside a kernel execution without an idle limit")
         self.assertEqual(names[-1], "stop")
         self.assertFalse(any((self.home / "sessions").iterdir()), "VM stopped")
         state = json.loads((self.export / zt_colab.STATE).read_text())
