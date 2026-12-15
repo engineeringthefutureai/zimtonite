@@ -389,10 +389,9 @@ impl JobRunner {
         };
 
         if self.options.external_embed {
-            if self.options.mode != JobMode::Full {
+            if self.options.mode == JobMode::KeywordOnly {
                 return Err(ZimtoniteError::Validation(
-                    "--external-embed requires --mode full (Stage 2 must write the chunk spool)"
-                        .to_string(),
+                    "--external-embed requires --mode full or --mode semantic".to_string(),
                 ));
             }
             let prov = provider.as_ref().ok_or_else(|| {
@@ -414,14 +413,15 @@ impl JobRunner {
             {
                 let active = book_index_dir(&self.config.indexes_dir, &book.slug);
                 let up_to_date = active.join(VECTORS_FILENAME).exists()
-                    && active.join(TANTIVY_SUBDIR).exists()
+                    && (self.options.mode == JobMode::SemanticOnly
+                        || active.join(TANTIVY_SUBDIR).exists())
                     && read_manifest(&active)
                         .map(|m| verify_manifest(&m, source.zim_uuid(), Some(prov)).is_ok())
                         .unwrap_or(false);
                 if up_to_date {
                     return Err(ZimtoniteError::Validation(format!(
-                        "'{}' already has an up-to-date keyword and semantic index for provider \
-                         '{}'; pass --reindex to rebuild it",
+                        "'{}' already has an up-to-date semantic index for provider '{}'; pass \
+                         --reindex to rebuild it",
                         book.slug, prov.id
                     )));
                 }
@@ -434,6 +434,13 @@ impl JobRunner {
             ckpt.cost_confirmed = true;
         }
         if self.options.external_embed && !ckpt.external_embed {
+            if job.mode == JobMode::SemanticOnly && job.stage != JobStage::Scan {
+                return Err(ZimtoniteError::Validation(format!(
+                    "semantic job {} already started without --external-embed; rerun without \
+                     it or start over with --reindex",
+                    job.id
+                )));
+            }
             if ckpt.chunks_embedded > 0 && job.stage == JobStage::Embed {
                 return Err(ZimtoniteError::Validation(format!(
                     "job {} already embedded {} chunks over HTTP; rerun without --external-embed \
@@ -736,8 +743,11 @@ impl JobRunner {
                 }
             }
 
+            // An external semantic job still runs Stage 2, but only to write the
+            // chunk spool that the shard export reads (no Tantivy index).
+            let spool_stage = job_owned.mode != JobMode::SemanticOnly || ckpt_owned.external_embed;
             match job_owned.mode {
-                JobMode::Full | JobMode::KeywordOnly => {
+                _ if spool_stage => {
                     job_owned.stage = JobStage::KeywordIndex;
                     job_owned.items_done = 0;
                     job_owned.items_total = u64::from(entry_count);
@@ -752,7 +762,7 @@ impl JobRunner {
                         Some("starting keyword indexing".into()),
                     )?;
                 }
-                JobMode::SemanticOnly => {
+                _ => {
                     job_owned.stage = JobStage::Embed;
                     job_owned.items_done = 0;
                     job_owned.items_total = u64::from(entry_count);
@@ -808,10 +818,17 @@ impl JobRunner {
                 std::fs::remove_dir_all(&staging_tantivy)?;
             }
 
-            let tantivy = TantivyBookIndex::create_or_open(&staging_tantivy)?;
-            let mut writer = tantivy.writer(DEFAULT_TANTIVY_HEAP_BYTES)?;
+            // SemanticOnly reaches Stage 2 only for --external-embed: it writes
+            // the chunk spool for the shard export and no keyword index.
+            let spool_only = job_owned.mode == JobMode::SemanticOnly;
+            let mut writer = if spool_only {
+                None
+            } else {
+                let tantivy = TantivyBookIndex::create_or_open(&staging_tantivy)?;
+                Some(tantivy.writer(DEFAULT_TANTIVY_HEAP_BYTES)?)
+            };
 
-            let write_spool = job_owned.mode == JobMode::Full;
+            let write_spool = job_owned.mode == JobMode::Full || spool_only;
             let spool_path = chunk_spool_path(&config.spool_dir, job_owned.id);
             let mut spool = if write_spool {
                 Some(SpoolWriter::open_for_resume(
@@ -847,7 +864,9 @@ impl JobRunner {
                     &ckpt_owned,
                     &token,
                 )? {
-                    writer.commit()?;
+                    if let Some(w) = writer.as_mut() {
+                        w.commit()?;
+                    }
                     if let Some(ref mut sp) = spool {
                         sp.flush()?;
                     }
@@ -904,7 +923,9 @@ impl JobRunner {
                             &ckpt_owned,
                             &token,
                         )? {
-                            writer.commit()?;
+                            if let Some(w) = writer.as_mut() {
+                                w.commit()?;
+                            }
                             if let Some(ref mut sp) = spool {
                                 sp.flush()?;
                             }
@@ -927,7 +948,9 @@ impl JobRunner {
                             ckpt_owned.indexed_articles += 1;
                         }
                         for chunk in chunks {
-                            writer.add_chunk(chunk, entry_aliases)?;
+                            if let Some(w) = writer.as_mut() {
+                                w.add_chunk(chunk, entry_aliases)?;
+                            }
                             if let Some(ref mut sp) = spool {
                                 sp.append(&SpoolChunkRecord::from(chunk))?;
                             }
@@ -946,7 +969,9 @@ impl JobRunner {
                 ckpt_owned.next_entry_idx = cursor;
 
                 if batch_articles >= batch_limit {
-                    writer.commit()?;
+                    if let Some(w) = writer.as_mut() {
+                        w.commit()?;
+                    }
                     if let Some(ref mut sp) = spool {
                         sp.flush()?;
                     }
@@ -977,12 +1002,36 @@ impl JobRunner {
                 }
             }
 
-            writer.commit()?;
+            if let Some(w) = writer.as_mut() {
+                w.commit()?;
+            }
             if let Some(ref mut sp) = spool {
                 sp.flush()?;
             }
             drop(writer);
-            drop(tantivy);
+
+            if spool_only {
+                job_owned.stage = JobStage::Embed;
+                job_owned.items_done = 0;
+                job_owned.items_total = ckpt_owned.chunks_spooled;
+                ckpt_owned.stage = Some(JobStage::Embed);
+                let msg = format!(
+                    "stage 2 complete: {} content articles, {} chunks spooled for external \
+                     embedding",
+                    ckpt_owned.indexed_articles, ckpt_owned.chunks_spooled
+                );
+                jobs.append_job_log(job_owned.id, "info", &msg)?;
+                save_checkpoint_with(
+                    &jobs,
+                    &progress_tx,
+                    &mut job_owned,
+                    &ckpt_owned,
+                    0.0,
+                    None,
+                    Some(msg),
+                )?;
+                return Ok((job_owned, ckpt_owned, None));
+            }
 
             // Activate keyword search immediately upon completion.
             let active_dir = book_index_dir(&config.indexes_dir, &book_owned.slug);
@@ -3400,7 +3449,18 @@ mod tests {
         embedder: &Arc<MockEmbedder>,
         external_embed: bool,
     ) -> JobRunner {
+        external_runner_mode(cfg, stores, embedder, external_embed, JobMode::Full)
+    }
+
+    fn external_runner_mode(
+        cfg: &Config,
+        stores: &Arc<MemStores>,
+        embedder: &Arc<MockEmbedder>,
+        external_embed: bool,
+        mode: JobMode,
+    ) -> JobRunner {
         let opts = JobRunnerOptions {
+            mode,
             keyword_batch_articles: 2,
             external_embed,
             external_shard_chunks: 2,
@@ -3548,31 +3608,94 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn external_embed_rejects_non_full_mode() {
+    async fn external_embed_semantic_mode_skips_keyword_index() {
         let dir = TempDir::new().expect("temp dir");
         let cfg = Config::with_data_dir(dir.path()).expect("cfg");
         let prov = test_provider(false);
         let stores = MemStores::new(test_book(), Some(prov.clone()));
-        let embedder: Arc<dyn EmbeddingClient> = Arc::new(MockEmbedder {
+        let embedder = Arc::new(MockEmbedder {
+            cfg: prov.clone(),
+            fail_always: AtomicBool::new(false),
+            fail_once_at_call: None,
+            calls: AtomicUsize::new(0),
+            pause_after_calls: None,
+        });
+        let runner =
+            |ext| external_runner_mode(&cfg, &stores, &embedder, ext, JobMode::SemanticOnly);
+
+        let job = runner(true)
+            .run(
+                "test_wiki",
+                Some("prov-1"),
+                test_source(5),
+                JobControl::new().1,
+            )
+            .await
+            .expect("export run");
+        assert_eq!(job.status, JobStatus::Paused);
+        assert_eq!(job.mode, JobMode::SemanticOnly);
+        let active = book_index_dir(&cfg.indexes_dir, "test_wiki");
+        let staging = book_staging_dir_for_mode(&cfg.indexes_dir, "test_wiki", job.mode);
+        assert!(
+            !active.join(TANTIVY_SUBDIR).exists(),
+            "no keyword index built"
+        );
+        assert!(
+            !staging.join(TANTIVY_SUBDIR).exists(),
+            "no keyword index staged"
+        );
+        assert_ne!(stores.get_book_by_id(1).index_status, IndexStatus::Keyword);
+
+        let export = external_embed_dir(&cfg.spool_dir, job.id);
+        let manifest = read_external_manifest(&export)
+            .expect("read")
+            .expect("manifest");
+        assert_eq!(manifest.total_chunks, 5);
+        for shard in &manifest.shards {
+            write_fake_colab_vectors(&export, shard, prov.dimensions);
+        }
+
+        let job = runner(false)
+            .run(
+                "test_wiki",
+                Some("prov-1"),
+                test_source(5),
+                JobControl::new().1,
+            )
+            .await
+            .expect("ingest run");
+        assert_eq!(job.status, JobStatus::Completed);
+        assert_eq!(read_manifest(&active).expect("manifest").chunk_count, 5);
+        assert!(active.join(VECTORS_FILENAME).exists());
+        assert!(!active.join(TANTIVY_SUBDIR).exists());
+        assert!(!export.exists());
+
+        let err = runner(true)
+            .run(
+                "test_wiki",
+                Some("prov-1"),
+                test_source(5),
+                JobControl::new().1,
+            )
+            .await
+            .expect_err("already indexed");
+        assert!(err.to_string().contains("up-to-date"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn external_embed_rejects_keyword_mode() {
+        let dir = TempDir::new().expect("temp dir");
+        let cfg = Config::with_data_dir(dir.path()).expect("cfg");
+        let prov = test_provider(false);
+        let stores = MemStores::new(test_book(), Some(prov.clone()));
+        let embedder = Arc::new(MockEmbedder {
             cfg: prov,
             fail_always: AtomicBool::new(false),
             fail_once_at_call: None,
             calls: AtomicUsize::new(0),
             pause_after_calls: None,
         });
-        let runner = JobRunner::new(
-            cfg,
-            stores.clone(),
-            stores.clone(),
-            stores.clone(),
-            Arc::new(MockFactory(embedder)),
-            JobRunnerOptions {
-                mode: JobMode::SemanticOnly,
-                external_embed: true,
-                ..Default::default()
-            },
-        );
-        let err = runner
+        let err = external_runner_mode(&cfg, &stores, &embedder, true, JobMode::KeywordOnly)
             .run(
                 "test_wiki",
                 Some("prov-1"),
@@ -3580,8 +3703,11 @@ mod tests {
                 JobControl::new().1,
             )
             .await
-            .expect_err("semantic mode rejected");
-        assert!(err.to_string().contains("--mode full"));
+            .expect_err("keyword mode rejected");
+        assert!(
+            err.to_string().contains("--mode full or --mode semantic"),
+            "{err}"
+        );
     }
 
     #[tokio::test]

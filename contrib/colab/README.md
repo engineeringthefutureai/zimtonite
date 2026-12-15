@@ -44,6 +44,11 @@ Options before `--` go to `zimtonite index`. Options after `--` go to
 3. reruns `zimtonite index BOOK --external-embed`: ingests the vectors,
    builds the HNSW index, activates it and deletes the export.
 
+If the keyword index already exists elsewhere (same ZIM, same chunker
+version), add `--mode semantic`: step 1 then only writes the shards, and the
+finished vectors can be moved with `zimtonite export --parts semantic` /
+`zimtonite import`.
+
 **Interrupted, out of budget, or no G4 available? Rerun the same command.**
 Finished shards are kept, so you lose at most the shard in flight.
 

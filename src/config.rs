@@ -145,7 +145,8 @@ pub struct IndexArgs {
     ///
     /// Stage 3 exports prompt shards to `spool/<job_id>.colab/` and pauses until
     /// `contrib/colab/zt_colab.py` returns vector shards; rerun the same command
-    /// to ingest them and activate the index. Requires `--mode full`.
+    /// to ingest them and activate the index. Works with `--mode full` (keyword
+    /// index plus shards) and `--mode semantic` (shards only, no keyword index).
     #[arg(long, default_value_t = false)]
     pub external_embed: bool,
 

@@ -77,9 +77,12 @@ huggingface-cli login                 # only if the model is gated (EmbeddingGem
 
 ## 3. Phase 1 — Export (`zimtonite index --external-embed`)
 
-`--external-embed` is a flag on the normal durable **Full-mode** job; it does
-not add a separate pipeline. Stage 1 (scan) and Stage 2 (Tantivy + chunk spool)
-run unchanged, and keyword search goes live at the end of Stage 2 as usual.
+`--external-embed` is a flag on the normal durable job; it does not add a
+separate pipeline. In **Full** mode, Stage 1 (scan) and Stage 2 (Tantivy +
+chunk spool) run unchanged, and keyword search goes live at the end of Stage 2
+as usual. In **Semantic** mode, Stage 2 runs with the same checkpoints but
+writes only the chunk spool (no Tantivy), for a keyword index that is built
+or imported elsewhere from the same ZIM and `chunker_version`.
 
 Stage 3 is then replaced by the *external embed* path:
 
@@ -254,8 +257,12 @@ Re-running the same command resumes the paused job:
    activate, delete spool). Stage 5 also deletes `spool/<job_id>.colab/`,
    which holds article text, preserving the pointer-only invariant.
 
-Because Stage 2 built Tantivy in the same Full job, every vector `chunk_id`
-resolves through `TantivyBookIndex::lookup_pointers` by construction.
+In Full mode, Stage 2 built Tantivy in the same job, so every vector
+`chunk_id` resolves through `TantivyBookIndex::lookup_pointers` by
+construction. A Semantic-mode result only resolves against a keyword index of
+the same ZIM UUID and `chunker_version` (chunk ids are derived from both):
+move it with `zimtonite export --parts semantic` / `zimtonite import` to the
+instance holding that keyword index, or import that index here.
 
 ---
 
