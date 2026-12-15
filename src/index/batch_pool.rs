@@ -50,10 +50,20 @@ pub struct BatchEndpointPool {
 }
 
 impl BatchEndpointPool {
-    /// Creates a pool from `(url, client)` pairs. All endpoints start healthy.
+    /// Creates a pool from `(url, client)` pairs with 1 in-flight batch per endpoint.
+    /// All endpoints start healthy.
     pub fn new(
         clients: Vec<(String, Arc<dyn EmbeddingClient>)>,
         probe_interval: Duration,
+    ) -> Result<Self> {
+        Self::with_concurrency(clients, probe_interval, 1)
+    }
+
+    /// Creates a pool allowing up to `max_in_flight_per_endpoint` concurrent batches per healthy endpoint.
+    pub fn with_concurrency(
+        clients: Vec<(String, Arc<dyn EmbeddingClient>)>,
+        probe_interval: Duration,
+        max_in_flight_per_endpoint: usize,
     ) -> Result<Self> {
         if clients.is_empty() {
             return Err(ZimtoniteError::Config(
@@ -77,7 +87,7 @@ impl BatchEndpointPool {
         Ok(Self {
             endpoints,
             probe_interval: probe_interval.max(Duration::from_millis(5)),
-            max_in_flight_per_endpoint: 1,
+            max_in_flight_per_endpoint: max_in_flight_per_endpoint.clamp(1, 16),
             rr_cursor: 0,
         })
     }
@@ -95,6 +105,12 @@ impl BatchEndpointPool {
     /// Total number of batches currently in flight across all endpoints.
     pub fn total_in_flight(&self) -> usize {
         self.endpoints.iter().map(|e| e.in_flight).sum()
+    }
+
+    /// Maximum concurrent in-flight batches supported across currently healthy endpoints.
+    pub fn total_healthy_capacity(&self) -> usize {
+        self.healthy_count()
+            .saturating_mul(self.max_in_flight_per_endpoint)
     }
 
     /// Snapshot of per-endpoint `(url, completed_batches, healthy)` for metrics/logging.
@@ -207,5 +223,82 @@ impl BatchEndpointPool {
             }
         }
         results
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+
+    use super::BatchEndpointPool;
+    use crate::embed::{EmbeddingClient, ProviderTestResult};
+    use crate::error::Result;
+    use crate::types::{ProviderAdapter, ProviderConfig};
+
+    struct DummyEmbedder(ProviderConfig);
+
+    #[async_trait]
+    impl EmbeddingClient for DummyEmbedder {
+        fn config(&self) -> &ProviderConfig {
+            &self.0
+        }
+
+        async fn embed_documents(&self, inputs: &[String]) -> Result<Vec<Vec<f32>>> {
+            Ok(inputs.iter().map(|_| vec![1.0, 0.0, 0.0, 0.0]).collect())
+        }
+
+        async fn embed_query(&self, _query: &str) -> Result<Vec<f32>> {
+            Ok(vec![1.0, 0.0, 0.0, 0.0])
+        }
+
+        async fn test_connection(&self) -> Result<ProviderTestResult> {
+            Ok(ProviderTestResult {
+                reachable: true,
+                model: "dummy".to_string(),
+                dimensions: 4,
+                latency_ms: 1,
+            })
+        }
+    }
+
+    #[test]
+    fn with_concurrency_limits_and_releases_slots() {
+        let cfg = ProviderConfig {
+            id: "p1".to_string(),
+            name: "Dummy".to_string(),
+            adapter: ProviderAdapter::OpenAiCompatible,
+            base_url: "http://ep1:8000/v1".to_string(),
+            batch_urls: Vec::new(),
+            model: "dummy".to_string(),
+            dimensions: 4,
+            api_key: None,
+            is_cloud: false,
+            query_prefix: None,
+            doc_prefix: None,
+            cost_per_million_tokens: None,
+        };
+        let client: Arc<dyn EmbeddingClient> = Arc::new(DummyEmbedder(cfg));
+        let mut pool = BatchEndpointPool::with_concurrency(
+            vec![("http://ep1:8000/v1".to_string(), client)],
+            Duration::from_secs(5),
+            2,
+        )
+        .expect("pool");
+
+        assert_eq!(pool.total_healthy_capacity(), 2);
+        let (idx1, _, _) = pool.acquire_idle_healthy().expect("slot 1");
+        let (idx2, _, _) = pool.acquire_idle_healthy().expect("slot 2");
+        assert_eq!(idx1, 0);
+        assert_eq!(idx2, 0);
+        assert_eq!(pool.total_in_flight(), 2);
+        assert!(pool.acquire_idle_healthy().is_none());
+
+        pool.release_success(idx1);
+        assert_eq!(pool.total_in_flight(), 1);
+        let (_, _, _) = pool.acquire_idle_healthy().expect("slot freed");
+        assert_eq!(pool.total_in_flight(), 2);
     }
 }

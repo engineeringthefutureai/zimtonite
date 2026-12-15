@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
@@ -131,6 +131,14 @@ pub struct JobRunnerOptions {
     pub min_embed_batch_size: usize,
     /// Maximum batch size when scaling up during healthy throughput.
     pub max_embed_batch_size: usize,
+    /// Maximum estimated tokens per embedding request in Stage 3.
+    pub max_embed_batch_tokens: usize,
+    /// Maximum concurrent in-flight embedding requests per healthy endpoint in Stage 3.
+    pub embed_concurrency_per_endpoint: usize,
+    /// Flush `VectorSpoolWriter` and write SQLite checkpoint at least every N Stage 3 chunks.
+    pub embed_checkpoint_interval_chunks: u64,
+    /// Flush `VectorSpoolWriter` and write SQLite checkpoint at least every `Duration` in Stage 3.
+    pub embed_checkpoint_interval: Duration,
     /// Maximum retry attempts per failed embedding batch before counting a failure.
     pub max_retries_per_batch: usize,
     /// Consecutive batch failures that trigger an automatic pause.
@@ -164,9 +172,13 @@ impl Default for JobRunnerOptions {
             mode: JobMode::Full,
             worker_threads: default_worker_threads(),
             keyword_batch_articles: 2_500,
-            initial_embed_batch_size: 32,
+            initial_embed_batch_size: 64,
             min_embed_batch_size: 1,
-            max_embed_batch_size: 128,
+            max_embed_batch_size: 256,
+            max_embed_batch_tokens: 16_384,
+            embed_concurrency_per_endpoint: 2,
+            embed_checkpoint_interval_chunks: 2_048,
+            embed_checkpoint_interval: Duration::from_secs(10),
             max_retries_per_batch: 3,
             max_consecutive_errors: 5,
             base_backoff_ms: 250,
@@ -1009,7 +1021,17 @@ impl JobRunner {
             let client = self.embedders.create_client(&ep_cfg).await?;
             endpoint_clients.push((url.clone(), client));
         }
-        let mut pool = BatchEndpointPool::new(endpoint_clients, self.options.batch_probe_interval)?;
+        let effective_concurrency =
+            if self.options.max_embed_batch_size <= 8 || self.options.max_cost_usd.is_some() {
+                1
+            } else {
+                self.options.embed_concurrency_per_endpoint
+            };
+        let mut pool = BatchEndpointPool::with_concurrency(
+            endpoint_clients,
+            self.options.batch_probe_interval,
+            effective_concurrency,
+        )?;
 
         let total_entries = source.entry_count();
         job.stage = JobStage::Embed;
@@ -1023,11 +1045,15 @@ impl JobRunner {
         ckpt.stage = Some(JobStage::Embed);
         let init_msg = if pool.endpoint_count() > 1 {
             format!(
-                "embedding chunks across {} endpoints",
-                pool.endpoint_count()
+                "embedding chunks across {} endpoints (concurrency={})",
+                pool.endpoint_count(),
+                effective_concurrency
             )
         } else {
-            format!("embedding chunks via {}", batch_urls[0])
+            format!(
+                "embedding chunks via {} (concurrency={})",
+                batch_urls[0], effective_concurrency
+            )
         };
         self.jobs.append_job_log(job.id, "info", &init_msg)?;
         self.save_checkpoint(job, ckpt, Some(init_msg))?;
@@ -1036,9 +1062,16 @@ impl JobRunner {
             self.options.min_embed_batch_size.max(1),
             self.options.max_embed_batch_size.max(1),
         );
+        let max_batch_tokens = self.options.max_embed_batch_tokens.max(512);
         let mut consecutive_errors = 0_usize;
         let mut unavailable_rounds = 0_usize;
-        let mut tracker = RateTracker::new(0.3);
+        let mut chunk_tracker = RateTracker::new(0.3);
+        let mut entry_tracker = RateTracker::new(0.3);
+        let mut last_chunk_tick = Instant::now();
+        let mut last_entry_tick = Instant::now();
+        let mut pending_rate_chunks = 0_u64;
+        let mut last_ckpt_at = Instant::now();
+        let mut chunks_since_ckpt = 0_u64;
         let mut last_log = Instant::now();
 
         struct QueuedChunk {
@@ -1046,21 +1079,31 @@ impl JobRunner {
             next_entry_idx: u32,
             next_chunk_skip: u64,
         }
+        struct DirectExtractionBlock {
+            chunks: Vec<QueuedChunk>,
+            articles_scanned: u64,
+            indexed_articles: u64,
+            block_end_entry_idx: u32,
+        }
         struct PendingBatch {
-            seq: u64,
+            wave_seq: u64,
             records: Vec<SpoolChunkRecord>,
             texts: Vec<String>,
             tokens: u64,
-            next_entry_idx: u32,
-            next_chunk_skip: u64,
         }
-        struct CompletedBatch {
+        struct CompletedSubBatch {
             records: Vec<SpoolChunkRecord>,
             vectors: Vec<Vec<f32>>,
             tokens: u64,
-            elapsed: Duration,
+        }
+        struct WaveState {
+            remaining_batches: usize,
+            completed_batches: Vec<CompletedSubBatch>,
+            articles_scanned: u64,
+            indexed_articles: u64,
             next_entry_idx: u32,
             next_chunk_skip: u64,
+            force_checkpoint: bool,
         }
         struct InFlightResult {
             ep_idx: usize,
@@ -1068,30 +1111,146 @@ impl JobRunner {
             batch: PendingBatch,
             outcome: Result<Vec<Vec<f32>>>,
             retries_used: u64,
-            elapsed: Duration,
         }
 
-        let mut stream_cursor = ckpt.embed_next_entry_idx;
-        let mut initial_skip = ckpt.embed_entry_chunk_skip;
+        // Background ZIM extraction producer for direct SemanticOnly mode so ZIM cluster
+        // decompression and HTML parsing overlap 100% with embedding HTTP requests.
+        let (mut direct_rx, producer_handle) = if direct_mode {
+            let (tx, rx) = mpsc::channel::<Result<DirectExtractionBlock>>(4);
+            let src_clone = Arc::clone(source);
+            let book_id = job.book_id;
+            let start_entry = ckpt.embed_next_entry_idx;
+            let initial_skip_count = ckpt.embed_entry_chunk_skip;
+            let worker_threads = self.options.worker_threads.max(1);
+            let small_step_mode = batch_size <= 8 || self.options.max_cost_usd.is_some();
+            let scan_limit = if small_step_mode { 16 } else { 256 };
+
+            let handle = tokio::spawn(async move {
+                let mut cursor = start_entry;
+                let mut skip_first = initial_skip_count;
+                while cursor < total_entries {
+                    let src_inner = Arc::clone(&src_clone);
+                    let cur_snapshot = cursor;
+                    let cur_skip = skip_first;
+                    skip_first = 0;
+                    let block_res = tokio::task::spawn_blocking(
+                        move || -> Result<(u32, DirectExtractionBlock)> {
+                            let mut c = cur_snapshot;
+                            let mut candidate_entries = Vec::with_capacity(scan_limit);
+                            while c < total_entries && candidate_entries.len() < scan_limit {
+                                let idx = c;
+                                c += 1;
+                                if let Some(meta) = src_inner.entry_meta(idx)? {
+                                    if meta.is_html_article && meta.redirect_target.is_none() {
+                                        candidate_entries.push(idx);
+                                    }
+                                }
+                            }
+                            let extracted = extract_chunk_batch_parallel(
+                                src_inner.as_ref(),
+                                book_id,
+                                &candidate_entries,
+                                worker_threads,
+                            )?;
+                            let mut out = Vec::new();
+                            let articles_scanned = candidate_entries.len() as u64;
+                            let mut indexed_articles = 0_u64;
+                            for (art_i, (&entry_idx, chunks)) in
+                                candidate_entries.iter().zip(extracted.iter()).enumerate()
+                            {
+                                let total_in_art = chunks.len();
+                                if total_in_art > 0 {
+                                    indexed_articles += 1;
+                                }
+                                let skip_n = if art_i == 0 && entry_idx == cur_snapshot {
+                                    cur_skip as usize
+                                } else {
+                                    0
+                                };
+                                for (k, chunk) in chunks.iter().enumerate().skip(skip_n) {
+                                    let (next_entry_idx, next_chunk_skip) = if k + 1 < total_in_art
+                                    {
+                                        (entry_idx, (k + 1) as u64)
+                                    } else {
+                                        (entry_idx + 1, 0)
+                                    };
+                                    out.push(QueuedChunk {
+                                        record: SpoolChunkRecord::from(chunk),
+                                        next_entry_idx,
+                                        next_chunk_skip,
+                                    });
+                                }
+                            }
+                            Ok((
+                                c,
+                                DirectExtractionBlock {
+                                    chunks: out,
+                                    articles_scanned,
+                                    indexed_articles,
+                                    block_end_entry_idx: c,
+                                },
+                            ))
+                        },
+                    )
+                    .await;
+
+                    match block_res {
+                        Ok(Ok((next_cursor, block))) => {
+                            cursor = next_cursor;
+                            if tx.send(Ok(block)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(Err(err)) => {
+                            let _ = tx.send(Err(err)).await;
+                            break;
+                        }
+                        Err(join_err) => {
+                            let _ = tx
+                                .send(Err(ZimtoniteError::Internal(format!(
+                                    "semantic stream task panicked: {join_err}"
+                                ))))
+                                .await;
+                            break;
+                        }
+                    }
+                }
+            });
+            (Some(rx), Some(handle))
+        } else {
+            (None, None)
+        };
+
         let mut stream_buf: VecDeque<QueuedChunk> = VecDeque::new();
+        let mut pending_articles_scanned = 0_u64;
+        let mut pending_indexed_articles = 0_u64;
+        let mut latest_stream_entry_idx = ckpt.embed_next_entry_idx;
         let mut spool_eof = false;
-        let mut next_seq_to_enqueue = 0_u64;
-        let mut next_seq_to_commit = 0_u64;
+        let mut next_wave_to_enqueue = 0_u64;
+        let mut next_wave_to_commit = 0_u64;
         let mut pending: VecDeque<PendingBatch> = VecDeque::new();
-        let mut completed: BTreeMap<u64, CompletedBatch> = BTreeMap::new();
+        let mut active_waves: BTreeMap<u64, WaveState> = BTreeMap::new();
         let mut in_flight: JoinSet<InFlightResult> = JoinSet::new();
+
+        macro_rules! abort_stage3 {
+            () => {
+                in_flight.abort_all();
+                if let Some(handle) = producer_handle.as_ref() {
+                    handle.abort();
+                }
+                vec_writer.flush()?;
+            };
+        }
 
         loop {
             if let Some(stopped) = self.check_control(job, ckpt, token)? {
-                in_flight.abort_all();
-                vec_writer.flush()?;
+                abort_stage3!();
                 return Ok(Some(stopped));
             }
 
             if let Some(cap) = self.options.max_cost_usd {
                 if job.spend_usd >= cap {
-                    in_flight.abort_all();
-                    vec_writer.flush()?;
+                    abort_stage3!();
                     let reason = format!(
                         "paused: spend ${:.4} reached budget cap ${:.4}",
                         job.spend_usd, cap
@@ -1110,154 +1269,189 @@ impl JobRunner {
                     if res.reachable {
                         let msg = format!("batch embedding endpoint online: {url}");
                         let _ = self.jobs.append_job_log(job.id, "info", &msg);
-                        self.emit_progress(job, Some(ckpt), tracker.rate(), None, Some(msg));
+                        self.emit_progress(job, Some(ckpt), chunk_tracker.rate(), None, Some(msg));
                     }
                 }
             }
 
-            // Fill pending queue enough to saturate healthy endpoints without reading
-            // far ahead into RAM.
-            let target_buffer = pool.healthy_count().max(1);
+            // Fill pending queue enough to saturate all endpoints and concurrency slots.
+            let target_buffer = pool.total_healthy_capacity().max(1).saturating_mul(2);
             while !spool_eof && pending.len() < target_buffer {
+                let small_step_mode = batch_size <= 8 || self.options.max_cost_usd.is_some();
+                let force_ckpt = small_step_mode;
+                let wave_target_chunks = if small_step_mode {
+                    batch_size
+                } else {
+                    batch_size
+                        .saturating_mul(pool.total_healthy_capacity().max(2))
+                        .clamp(batch_size, 1_024)
+                };
+
                 if let Some(ref mut sp_reader) = reader {
-                    let batch = sp_reader.read_batch(batch_size)?;
-                    if batch.is_empty() {
+                    let wave_records = sp_reader.read_batch(wave_target_chunks)?;
+                    if wave_records.is_empty() {
                         spool_eof = true;
                         break;
                     }
-                    let texts: Vec<String> = batch.iter().map(format_chunk_for_embedding).collect();
-                    let tokens: u64 = batch
-                        .iter()
-                        .map(|r| u64::from(r.pointer.tokens.max(1)))
-                        .sum();
-                    pending.push_back(PendingBatch {
-                        seq: next_seq_to_enqueue,
-                        records: batch,
-                        texts,
-                        tokens,
-                        next_entry_idx: 0,
-                        next_chunk_skip: 0,
-                    });
-                    next_seq_to_enqueue += 1;
-                } else {
-                    while stream_buf.len() < batch_size && stream_cursor < total_entries {
-                        let src_clone = Arc::clone(source);
-                        let book_id = job.book_id;
-                        let start_cursor = stream_cursor;
-                        let skip_first = initial_skip;
-                        initial_skip = 0;
-                        let worker_threads = self.options.worker_threads.max(1);
-                        let (new_cursor, produced) = tokio::task::spawn_blocking(
-                            move || -> Result<(u32, Vec<QueuedChunk>)> {
-                                let mut c = start_cursor;
-                                let mut candidate_entries = Vec::with_capacity(64);
-                                while c < total_entries && candidate_entries.len() < 64 {
-                                    let idx = c;
-                                    c += 1;
-                                    if let Some(meta) = src_clone.entry_meta(idx)? {
-                                        if meta.is_html_article && meta.redirect_target.is_none() {
-                                            candidate_entries.push(idx);
+                    let sub_batches =
+                        slice_wave_into_batches(wave_records, batch_size, max_batch_tokens);
+                    let wave_seq = next_wave_to_enqueue;
+                    next_wave_to_enqueue += 1;
+                    active_waves.insert(
+                        wave_seq,
+                        WaveState {
+                            remaining_batches: sub_batches.len(),
+                            completed_batches: Vec::with_capacity(sub_batches.len()),
+                            articles_scanned: 0,
+                            indexed_articles: 0,
+                            next_entry_idx: 0,
+                            next_chunk_skip: 0,
+                            force_checkpoint: force_ckpt,
+                        },
+                    );
+                    for rec_batch in sub_batches {
+                        let texts: Vec<String> =
+                            rec_batch.iter().map(format_chunk_for_embedding).collect();
+                        let tokens: u64 = rec_batch
+                            .iter()
+                            .map(|r| u64::from(r.pointer.tokens.max(1)))
+                            .sum();
+                        pending.push_back(PendingBatch {
+                            wave_seq,
+                            records: rec_batch,
+                            texts,
+                            tokens,
+                        });
+                    }
+                } else if let Some(ref mut rx) = direct_rx {
+                    let mut rx_closed = false;
+                    while stream_buf.len() < wave_target_chunks {
+                        match rx.try_recv() {
+                            Ok(Ok(block)) => {
+                                pending_articles_scanned += block.articles_scanned;
+                                pending_indexed_articles += block.indexed_articles;
+                                latest_stream_entry_idx = block.block_end_entry_idx;
+                                for q in block.chunks {
+                                    stream_buf.push_back(q);
+                                }
+                            }
+                            Ok(Err(err)) => {
+                                abort_stage3!();
+                                return Err(err);
+                            }
+                            Err(mpsc::error::TryRecvError::Empty) => {
+                                if !stream_buf.is_empty()
+                                    || !in_flight.is_empty()
+                                    || !pending.is_empty()
+                                {
+                                    break;
+                                }
+                                match rx.recv().await {
+                                    Some(Ok(block)) => {
+                                        pending_articles_scanned += block.articles_scanned;
+                                        pending_indexed_articles += block.indexed_articles;
+                                        latest_stream_entry_idx = block.block_end_entry_idx;
+                                        for q in block.chunks {
+                                            stream_buf.push_back(q);
                                         }
                                     }
-                                }
-                                let extracted = extract_chunk_batch_parallel(
-                                    src_clone.as_ref(),
-                                    book_id,
-                                    &candidate_entries,
-                                    worker_threads,
-                                )?;
-                                let mut out = Vec::new();
-                                for (art_i, (&entry_idx, chunks)) in
-                                    candidate_entries.iter().zip(extracted.iter()).enumerate()
-                                {
-                                    let total_in_art = chunks.len();
-                                    let skip_n = if art_i == 0 && entry_idx == start_cursor {
-                                        skip_first as usize
-                                    } else {
-                                        0
-                                    };
-                                    for (k, chunk) in chunks.iter().enumerate().skip(skip_n) {
-                                        let (next_entry_idx, next_chunk_skip) =
-                                            if k + 1 < total_in_art {
-                                                (entry_idx, (k + 1) as u64)
-                                            } else {
-                                                (entry_idx + 1, 0)
-                                            };
-                                        out.push(QueuedChunk {
-                                            record: SpoolChunkRecord::from(chunk),
-                                            next_entry_idx,
-                                            next_chunk_skip,
-                                        });
+                                    Some(Err(err)) => {
+                                        abort_stage3!();
+                                        return Err(err);
+                                    }
+                                    None => {
+                                        rx_closed = true;
+                                        break;
                                     }
                                 }
-                                Ok((c, out))
-                            },
-                        )
-                        .await
-                        .map_err(|err| {
-                            ZimtoniteError::Internal(format!(
-                                "semantic stream task panicked: {err}"
-                            ))
-                        })??;
-                        stream_cursor = new_cursor;
-                        for q in produced {
-                            stream_buf.push_back(q);
+                            }
+                            Err(mpsc::error::TryRecvError::Disconnected) => {
+                                rx_closed = true;
+                                break;
+                            }
                         }
                     }
 
-                    if stream_buf.is_empty() && stream_cursor >= total_entries {
-                        spool_eof = true;
+                    if stream_buf.is_empty() {
+                        if rx_closed {
+                            spool_eof = true;
+                            ckpt.articles_processed += pending_articles_scanned;
+                            ckpt.indexed_articles += pending_indexed_articles;
+                            pending_articles_scanned = 0;
+                            pending_indexed_articles = 0;
+                            if latest_stream_entry_idx > ckpt.embed_next_entry_idx {
+                                ckpt.embed_next_entry_idx = latest_stream_entry_idx;
+                                job.items_done = u64::from(ckpt.embed_next_entry_idx);
+                            }
+                            break;
+                        }
+                        // Background producer is currently working while in-flight batches are running.
                         break;
                     }
 
-                    let take_n = stream_buf.len().min(batch_size);
-                    if take_n == 0 {
-                        continue;
-                    }
-                    let mut records = Vec::with_capacity(take_n);
-                    let mut last_next_entry = stream_cursor;
+                    let take_n = stream_buf.len().min(wave_target_chunks);
+                    let mut wave_records = Vec::with_capacity(take_n);
+                    let mut last_next_entry = latest_stream_entry_idx;
                     let mut last_next_skip = 0_u64;
                     for _ in 0..take_n {
                         if let Some(q) = stream_buf.pop_front() {
                             last_next_entry = q.next_entry_idx;
                             last_next_skip = q.next_chunk_skip;
-                            records.push(q.record);
+                            wave_records.push(q.record);
                         }
                     }
-                    let texts: Vec<String> =
-                        records.iter().map(format_chunk_for_embedding).collect();
-                    let tokens: u64 = records
-                        .iter()
-                        .map(|r| u64::from(r.pointer.tokens.max(1)))
-                        .sum();
-                    pending.push_back(PendingBatch {
-                        seq: next_seq_to_enqueue,
-                        records,
-                        texts,
-                        tokens,
-                        next_entry_idx: last_next_entry,
-                        next_chunk_skip: last_next_skip,
-                    });
-                    next_seq_to_enqueue += 1;
+                    let wave_articles = pending_articles_scanned;
+                    let wave_indexed = pending_indexed_articles;
+                    pending_articles_scanned = 0;
+                    pending_indexed_articles = 0;
+
+                    let sub_batches =
+                        slice_wave_into_batches(wave_records, batch_size, max_batch_tokens);
+                    let wave_seq = next_wave_to_enqueue;
+                    next_wave_to_enqueue += 1;
+                    active_waves.insert(
+                        wave_seq,
+                        WaveState {
+                            remaining_batches: sub_batches.len(),
+                            completed_batches: Vec::with_capacity(sub_batches.len()),
+                            articles_scanned: wave_articles,
+                            indexed_articles: wave_indexed,
+                            next_entry_idx: last_next_entry,
+                            next_chunk_skip: last_next_skip,
+                            force_checkpoint: force_ckpt,
+                        },
+                    );
+                    for rec_batch in sub_batches {
+                        let texts: Vec<String> =
+                            rec_batch.iter().map(format_chunk_for_embedding).collect();
+                        let tokens: u64 = rec_batch
+                            .iter()
+                            .map(|r| u64::from(r.pointer.tokens.max(1)))
+                            .sum();
+                        pending.push_back(PendingBatch {
+                            wave_seq,
+                            records: rec_batch,
+                            texts,
+                            tokens,
+                        });
+                    }
                 }
             }
 
-            if pending.is_empty() && in_flight.is_empty() && completed.is_empty() {
+            if pending.is_empty() && in_flight.is_empty() && active_waves.is_empty() && spool_eof {
                 break;
             }
 
-            // Dispatch pending batches concurrently across all healthy idle endpoints.
-            while let Some(batch) = pending.front() {
-                let _ = batch;
+            // Dispatch pending batches concurrently across all healthy endpoint concurrency slots.
+            while !pending.is_empty() {
                 let Some((ep_idx, ep_url, client)) = pool.acquire_idle_healthy() else {
                     break;
                 };
-                let batch = pending.pop_front().expect("checked front");
+                let batch = pending.pop_front().expect("checked non-empty");
                 let max_retries = self.options.max_retries_per_batch;
                 let base_backoff_ms = self.options.base_backoff_ms;
 
                 in_flight.spawn(async move {
-                    let started = Instant::now();
                     let (outcome, retries_used) = embed_batch_with_transient_retries(
                         &client,
                         &batch.texts,
@@ -1271,7 +1465,6 @@ impl JobRunner {
                         batch,
                         outcome,
                         retries_used,
-                        elapsed: started.elapsed(),
                     }
                 });
             }
@@ -1285,6 +1478,7 @@ impl JobRunner {
                     .max_unavailable_probe_rounds
                     .is_some_and(|max| unavailable_rounds >= max)
                 {
+                    abort_stage3!();
                     let reason = format!(
                         "auto-paused after {} probe cycles with all batch endpoints unavailable: {}",
                         unavailable_rounds,
@@ -1313,7 +1507,7 @@ impl JobRunner {
                 });
                 loop {
                     if let Some(stopped) = self.check_control(job, ckpt, token)? {
-                        vec_writer.flush()?;
+                        abort_stage3!();
                         return Ok(Some(stopped));
                     }
                     let now = tokio::time::Instant::now();
@@ -1322,6 +1516,31 @@ impl JobRunner {
                     }
                     let slice = (deadline - now).min(Duration::from_millis(100));
                     tokio::time::sleep(slice).await;
+                }
+                continue;
+            }
+
+            // If nothing is in flight yet (producer still working on the very first block),
+            // yield briefly before re-checking producer channel.
+            if in_flight.is_empty() {
+                if let Some(ref mut rx) = direct_rx {
+                    match rx.recv().await {
+                        Some(Ok(block)) => {
+                            pending_articles_scanned += block.articles_scanned;
+                            pending_indexed_articles += block.indexed_articles;
+                            latest_stream_entry_idx = block.block_end_entry_idx;
+                            for q in block.chunks {
+                                stream_buf.push_back(q);
+                            }
+                        }
+                        Some(Err(err)) => {
+                            abort_stage3!();
+                            return Err(err);
+                        }
+                        None => {
+                            spool_eof = true;
+                        }
+                    }
                 }
                 continue;
             }
@@ -1338,6 +1557,7 @@ impl JobRunner {
                 Ok(vectors) => {
                     if vectors.len() != res.batch.records.len() {
                         pool.release_only(res.ep_idx);
+                        abort_stage3!();
                         return Err(ZimtoniteError::Embedding(format!(
                             "embedding batch size mismatch from {}: sent {}, received {}",
                             res.ep_url,
@@ -1348,6 +1568,7 @@ impl JobRunner {
                     for vec in &vectors {
                         if vec.len() != provider.dimensions as usize {
                             pool.release_only(res.ep_idx);
+                            abort_stage3!();
                             return Err(ZimtoniteError::ManifestMismatch(format!(
                                 "provider {} returned {}-d vector, expected {}-d",
                                 res.ep_url,
@@ -1361,55 +1582,103 @@ impl JobRunner {
                     consecutive_errors = 0;
                     unavailable_rounds = 0;
 
-                    completed.insert(
-                        res.batch.seq,
-                        CompletedBatch {
+                    pending_rate_chunks += res.batch.records.len() as u64;
+                    let now = Instant::now();
+                    let wall_chunk_dt = now.saturating_duration_since(last_chunk_tick);
+                    if wall_chunk_dt >= Duration::from_millis(250) {
+                        chunk_tracker.record(pending_rate_chunks, wall_chunk_dt);
+                        pending_rate_chunks = 0;
+                        last_chunk_tick = now;
+                    }
+
+                    if let Some(wave) = active_waves.get_mut(&res.batch.wave_seq) {
+                        wave.remaining_batches = wave.remaining_batches.saturating_sub(1);
+                        wave.completed_batches.push(CompletedSubBatch {
                             records: res.batch.records,
                             vectors,
                             tokens: res.batch.tokens,
-                            elapsed: res.elapsed,
-                            next_entry_idx: res.batch.next_entry_idx,
-                            next_chunk_skip: res.batch.next_chunk_skip,
-                        },
-                    );
+                        });
+                    }
 
-                    // Flush contiguous completed batches in strict sequence order so
+                    // Commit contiguous completed waves in strict wave order so
                     // VectorSpoolWriter and SQLite checkpoints remain crash-safe.
-                    let mut flushed_any = false;
-                    let mut last_rate = tracker.rate();
-                    while let Some(done_batch) = completed.remove(&next_seq_to_commit) {
-                        for (rec, vec) in done_batch.records.iter().zip(done_batch.vectors.iter()) {
-                            vec_writer.append(rec.pointer.chunk_id, vec)?;
+                    let mut committed_any_wave = false;
+                    let mut force_ckpt_now = false;
+                    while active_waves
+                        .get(&next_wave_to_commit)
+                        .is_some_and(|w| w.remaining_batches == 0)
+                    {
+                        let wave = active_waves
+                            .remove(&next_wave_to_commit)
+                            .expect("checked remaining_batches == 0");
+                        let prev_entry_idx = ckpt.embed_next_entry_idx;
+                        let mut wave_chunks = 0_u64;
+                        for sub in wave.completed_batches {
+                            for (rec, vec) in sub.records.iter().zip(sub.vectors.iter()) {
+                                vec_writer.append(rec.pointer.chunk_id, vec)?;
+                            }
+                            wave_chunks += sub.records.len() as u64;
+                            job.tokens_processed += sub.tokens;
+                            if provider.is_cloud {
+                                let delta_cost = (sub.tokens as f64 / 1_000_000.0)
+                                    * provider.cost_per_million_tokens.unwrap_or(0.0);
+                                job.spend_usd += delta_cost;
+                            }
                         }
-                        ckpt.chunks_embedded += done_batch.records.len() as u64;
+                        ckpt.chunks_embedded += wave_chunks;
+                        ckpt.articles_processed += wave.articles_scanned;
+                        ckpt.indexed_articles += wave.indexed_articles;
+                        chunks_since_ckpt += wave_chunks;
                         if direct_mode {
-                            ckpt.embed_next_entry_idx = done_batch.next_entry_idx;
-                            ckpt.embed_entry_chunk_skip = done_batch.next_chunk_skip;
+                            ckpt.embed_next_entry_idx = wave.next_entry_idx;
+                            ckpt.embed_entry_chunk_skip = wave.next_chunk_skip;
                             job.items_done = u64::from(ckpt.embed_next_entry_idx);
+                            let entries_delta =
+                                u64::from(wave.next_entry_idx.saturating_sub(prev_entry_idx));
+                            if entries_delta > 0 {
+                                let entry_dt = now.saturating_duration_since(last_entry_tick);
+                                entry_tracker.record(entries_delta, entry_dt);
+                                last_entry_tick = now;
+                            }
                         } else {
                             job.items_done = ckpt.chunks_embedded;
                         }
-                        job.tokens_processed += done_batch.tokens;
-                        if provider.is_cloud {
-                            let delta_cost = (done_batch.tokens as f64 / 1_000_000.0)
-                                * provider.cost_per_million_tokens.unwrap_or(0.0);
-                            job.spend_usd += delta_cost;
-                        }
-                        last_rate =
-                            tracker.record(done_batch.records.len() as u64, done_batch.elapsed);
-                        next_seq_to_commit += 1;
-                        flushed_any = true;
+                        force_ckpt_now |= wave.force_checkpoint;
+                        next_wave_to_commit += 1;
+                        committed_any_wave = true;
                     }
 
-                    if flushed_any {
-                        vec_writer.flush()?;
+                    if committed_any_wave {
+                        if pending_rate_chunks > 0 {
+                            let rem_dt = now.saturating_duration_since(last_chunk_tick);
+                            chunk_tracker.record(pending_rate_chunks, rem_dt);
+                            pending_rate_chunks = 0;
+                            last_chunk_tick = now;
+                        }
                         if batch_size < self.options.max_embed_batch_size {
                             batch_size = (batch_size * 2).min(self.options.max_embed_batch_size);
                         }
                         ckpt.current_batch_size = batch_size;
-                        let eta = tracker.eta_seconds(job.items_done, job.items_total);
-                        self.save_checkpoint_with_rate(job, ckpt, last_rate, eta, None)?;
-                        log_stage_progress_if_due(&mut last_log, job, ckpt, last_rate, eta);
+
+                        let rate = chunk_tracker.rate();
+                        let eta = if direct_mode {
+                            entry_tracker.eta_seconds(job.items_done, job.items_total)
+                        } else {
+                            chunk_tracker.eta_seconds(job.items_done, job.items_total)
+                        };
+
+                        if force_ckpt_now
+                            || chunks_since_ckpt >= self.options.embed_checkpoint_interval_chunks
+                            || last_ckpt_at.elapsed() >= self.options.embed_checkpoint_interval
+                        {
+                            vec_writer.flush()?;
+                            self.save_checkpoint_with_rate(job, ckpt, rate, eta, None)?;
+                            chunks_since_ckpt = 0;
+                            last_ckpt_at = Instant::now();
+                        } else {
+                            self.emit_progress(job, Some(ckpt), rate, eta, None);
+                        }
+                        log_stage_progress_if_due(&mut last_log, job, ckpt, rate, eta);
                     }
                 }
                 Err(err) if err.is_embedding_unavailable() => {
@@ -1421,8 +1690,8 @@ impl JobRunner {
                         job.id,
                         "warn",
                         &format!(
-                            "batch endpoint {} unavailable (re-queueing batch {}): {err}",
-                            res.ep_url, res.batch.seq
+                            "batch endpoint {} unavailable (re-queueing wave {} batch): {err}",
+                            res.ep_url, res.batch.wave_seq
                         ),
                     );
                     pending.push_front(res.batch);
@@ -1432,7 +1701,7 @@ impl JobRunner {
                 Err(err) => {
                     pool.release_only(res.ep_idx);
                     if matches!(err, ZimtoniteError::ManifestMismatch(_)) {
-                        in_flight.abort_all();
+                        abort_stage3!();
                         return Err(err);
                     }
                     consecutive_errors += 1;
@@ -1451,8 +1720,7 @@ impl JobRunner {
                     ckpt.current_batch_size = batch_size;
 
                     if consecutive_errors >= self.options.max_consecutive_errors {
-                        in_flight.abort_all();
-                        vec_writer.flush()?;
+                        abort_stage3!();
                         let reason = format!(
                             "auto-paused after {consecutive_errors} consecutive embedding errors: {err}"
                         );
@@ -1464,6 +1732,10 @@ impl JobRunner {
                     }
                 }
             }
+        }
+
+        if let Some(handle) = producer_handle {
+            handle.abort();
         }
 
         let ep_summary: Vec<String> = pool
@@ -1503,6 +1775,7 @@ impl JobRunner {
         let progress_tx = self.progress_tx.clone();
         let quantization = self.options.quantization;
         let normalization = self.options.normalization;
+        let worker_threads = self.options.worker_threads.max(1);
         let slug = book.slug.clone();
         let dims = provider.dimensions as usize;
         let token = token.clone();
@@ -1529,38 +1802,78 @@ impl JobRunner {
             )?;
 
             let index = VectorBookIndex::new(dims, quantization, normalization)?;
-            index.reserve(total as usize)?;
+            index.reserve_capacity_and_threads(total as usize, worker_threads)?;
 
             let mut added = 0_u64;
-            let mut batch_count = 0_u64;
-            let mut batch_start = Instant::now();
+            let mut vectors_since_ckpt = 0_u64;
+            let mut last_ckpt_at = Instant::now();
             let mut tracker = RateTracker::new(0.3);
             let mut last_log = Instant::now();
 
-            while let Some((chunk_id, vector)) = reader.read_next()? {
-                if added % 500 == 0 {
-                    if let Some(stopped) = check_control_with(
-                        &jobs,
-                        &progress_tx,
-                        &config,
-                        &mut job_owned,
-                        &ckpt_owned,
-                        &token,
-                    )? {
-                        return Ok((job_owned, ckpt_owned, Some(stopped)));
-                    }
+            const HNSW_BATCH: usize = 4_096;
+            loop {
+                if let Some(stopped) = check_control_with(
+                    &jobs,
+                    &progress_tx,
+                    &config,
+                    &mut job_owned,
+                    &ckpt_owned,
+                    &token,
+                )? {
+                    return Ok((job_owned, ckpt_owned, Some(stopped)));
                 }
 
-                index.add(chunk_id, &vector)?;
-                added += 1;
-                batch_count += 1;
+                let mut batch: Vec<(u64, Vec<f32>)> = Vec::with_capacity(HNSW_BATCH);
+                while batch.len() < HNSW_BATCH {
+                    match reader.read_next()? {
+                        Some(pair) => batch.push(pair),
+                        None => break,
+                    }
+                }
+                if batch.is_empty() {
+                    break;
+                }
 
-                if batch_count >= 500 {
-                    let rate = tracker.record(batch_count, batch_start.elapsed());
-                    batch_count = 0;
-                    batch_start = Instant::now();
-                    job_owned.items_done = added;
-                    let eta = tracker.eta_seconds(added, total);
+                let batch_started = Instant::now();
+                let batch_len = batch.len();
+                let threads = worker_threads.min(batch_len).max(1);
+                if threads <= 1 {
+                    for (chunk_id, vector) in &batch {
+                        index.add_reserved(*chunk_id, vector)?;
+                    }
+                } else {
+                    let per_worker = batch_len.div_ceil(threads);
+                    std::thread::scope(|scope| -> Result<()> {
+                        let mut handles = Vec::with_capacity(threads);
+                        for slice in batch.chunks(per_worker) {
+                            let idx_ref = &index;
+                            handles.push(scope.spawn(move || -> Result<()> {
+                                for (chunk_id, vector) in slice {
+                                    idx_ref.add_reserved(*chunk_id, vector)?;
+                                }
+                                Ok(())
+                            }));
+                        }
+                        for handle in handles {
+                            handle.join().map_err(|_| {
+                                ZimtoniteError::Internal(
+                                    "vector index worker thread panicked".to_string(),
+                                )
+                            })??;
+                        }
+                        Ok(())
+                    })?;
+                }
+
+                let count_u64 = batch_len as u64;
+                added += count_u64;
+                vectors_since_ckpt += count_u64;
+                let rate = tracker.record(count_u64, batch_started.elapsed());
+                job_owned.items_done = added;
+                let eta = tracker.eta_seconds(added, total);
+
+                if vectors_since_ckpt >= 10_000 || last_ckpt_at.elapsed() >= Duration::from_secs(5)
+                {
                     save_checkpoint_with(
                         &jobs,
                         &progress_tx,
@@ -1570,8 +1883,19 @@ impl JobRunner {
                         eta,
                         None,
                     )?;
-                    log_stage_progress_if_due(&mut last_log, &job_owned, &ckpt_owned, rate, eta);
+                    vectors_since_ckpt = 0;
+                    last_ckpt_at = Instant::now();
+                } else {
+                    emit_progress_with(
+                        &progress_tx,
+                        &job_owned,
+                        Some(&ckpt_owned),
+                        rate,
+                        eta,
+                        None,
+                    );
                 }
+                log_stage_progress_if_due(&mut last_log, &job_owned, &ckpt_owned, rate, eta);
             }
 
             let staging_dir = book_staging_dir_for_mode(&config.indexes_dir, &slug, job_owned.mode);
@@ -1979,6 +2303,41 @@ fn extract_chunk_batch_parallel(
         out.push(res?);
     }
     Ok(out)
+}
+
+fn slice_wave_into_batches(
+    mut records: Vec<SpoolChunkRecord>,
+    max_batch_size: usize,
+    max_batch_tokens: usize,
+) -> Vec<Vec<SpoolChunkRecord>> {
+    let cap_items = max_batch_size.max(1);
+    let cap_tokens = max_batch_tokens.max(1);
+    if records.is_empty() {
+        return Vec::new();
+    }
+
+    if records.len() > cap_items {
+        records.sort_by_key(|r| r.pointer.tokens);
+    }
+
+    let mut out = Vec::new();
+    let mut current = Vec::with_capacity(cap_items.min(records.len()));
+    let mut cur_tokens = 0_usize;
+
+    for rec in records {
+        let tok = usize::from(rec.pointer.tokens.max(1));
+        if !current.is_empty() && (current.len() >= cap_items || cur_tokens + tok > cap_tokens) {
+            out.push(std::mem::take(&mut current));
+            cur_tokens = 0;
+        }
+        current.push(rec);
+        cur_tokens += tok;
+    }
+
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
 }
 
 fn format_chunk_for_embedding(rec: &SpoolChunkRecord) -> String {
@@ -2923,6 +3282,11 @@ mod tests {
         assert_eq!(sem_job.status, JobStatus::Completed);
         assert_eq!(sem_job.mode, JobMode::SemanticOnly);
         assert!(sem_job.tokens_processed > 0);
+        let sem_ckpt: JobCheckpoint =
+            serde_json::from_str(sem_job.checkpoint.as_deref().expect("checkpoint"))
+                .expect("valid checkpoint");
+        assert!(sem_ckpt.articles_processed > 0);
+        assert!(sem_ckpt.indexed_articles > 0);
         assert!(!chunk_spool_path(&cfg.spool_dir, kw_job.id).exists());
         assert!(!vector_spool_path(&cfg.spool_dir, sem_job.id).exists());
 
@@ -2988,6 +3352,65 @@ mod tests {
         assert_eq!(
             stores.get_book_by_id(1).provider_id.as_deref(),
             Some("prov-1")
+        );
+    }
+
+    #[test]
+    fn slice_wave_sorts_by_length_and_respects_token_and_count_budgets() {
+        let make_rec = |id: u64, tokens: u16| SpoolChunkRecord {
+            pointer: crate::types::ChunkPointer {
+                chunk_id: id,
+                book_id: 1,
+                entry_idx: id as u32,
+                section_ord: 0,
+                para_start: 0,
+                para_end: 1,
+                kind: crate::types::ChunkKind::Lead,
+                tokens,
+                text_hash: id,
+            },
+            title: "T".to_string(),
+            section_title: "S".to_string(),
+            text: "x".to_string(),
+        };
+
+        let records = vec![
+            make_rec(1, 450),
+            make_rec(2, 40),
+            make_rec(3, 500),
+            make_rec(4, 30),
+            make_rec(5, 350),
+        ];
+
+        let batches = slice_wave_into_batches(records, 2, 500);
+        assert_eq!(batches.len(), 4);
+        assert_eq!(
+            batches[0]
+                .iter()
+                .map(|r| r.pointer.tokens)
+                .collect::<Vec<_>>(),
+            vec![30, 40]
+        );
+        assert_eq!(
+            batches[1]
+                .iter()
+                .map(|r| r.pointer.tokens)
+                .collect::<Vec<_>>(),
+            vec![350]
+        );
+        assert_eq!(
+            batches[2]
+                .iter()
+                .map(|r| r.pointer.tokens)
+                .collect::<Vec<_>>(),
+            vec![450]
+        );
+        assert_eq!(
+            batches[3]
+                .iter()
+                .map(|r| r.pointer.tokens)
+                .collect::<Vec<_>>(),
+            vec![500]
         );
     }
 }

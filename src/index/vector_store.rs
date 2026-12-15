@@ -81,6 +81,40 @@ impl VectorBookIndex {
         })
     }
 
+    /// Pre-allocates HNSW capacity for `capacity` vectors and up to `threads` concurrent writers.
+    pub fn reserve_capacity_and_threads(&self, capacity: usize, threads: usize) -> Result<()> {
+        if capacity == 0 {
+            return Ok(());
+        }
+        self.inner
+            .reserve_capacity_and_threads(capacity, threads.max(1))
+            .map_err(|err| {
+                ZimtoniteError::Index(format!(
+                    "failed to reserve usearch capacity and threads: {err}"
+                ))
+            })
+    }
+
+    /// Adds a vector keyed by `chunk_id` using already-reserved capacity (thread-safe for parallel inserts).
+    pub fn add_reserved(&self, chunk_id: u64, vector: &[f32]) -> Result<()> {
+        if vector.len() != self.dimensions {
+            return Err(ZimtoniteError::Validation(format!(
+                "vector dimension mismatch: expected {}, got {}",
+                self.dimensions,
+                vector.len()
+            )));
+        }
+
+        match self.normalization {
+            NormalizationKind::L2 => {
+                let normalized = normalize_l2(vector);
+                self.inner.add(chunk_id, &normalized)
+            }
+            NormalizationKind::None => self.inner.add(chunk_id, vector),
+        }
+        .map_err(|err| ZimtoniteError::Index(format!("usearch add failed: {err}")))
+    }
+
     /// Adds a vector keyed by `chunk_id`, normalizing if `NormalizationKind::L2` is active.
     pub fn add(&self, chunk_id: u64, vector: &[f32]) -> Result<()> {
         if vector.len() != self.dimensions {
@@ -96,14 +130,7 @@ impl VectorBookIndex {
             self.reserve(next_cap)?;
         }
 
-        match self.normalization {
-            NormalizationKind::L2 => {
-                let normalized = normalize_l2(vector);
-                self.inner.add(chunk_id, &normalized)
-            }
-            NormalizationKind::None => self.inner.add(chunk_id, vector),
-        }
-        .map_err(|err| ZimtoniteError::Index(format!("usearch add failed: {err}")))
+        self.add_reserved(chunk_id, vector)
     }
 
     /// Searches for the `limit` nearest vectors by cosine similarity.
@@ -300,5 +327,42 @@ mod tests {
             index.search(&wrong, 5),
             Err(ZimtoniteError::ManifestMismatch(_))
         ));
+    }
+
+    #[test]
+    fn parallel_add_reserved_inserts_and_queries_correctly() {
+        let dims = 64;
+        let total = 128usize;
+        let index =
+            VectorBookIndex::new(dims, VectorQuantization::I8, NormalizationKind::L2).expect("new");
+        index
+            .reserve_capacity_and_threads(total, 4)
+            .expect("reserve threads");
+
+        let vectors: Vec<Vec<f32>> = (0..total)
+            .map(|i| basis_vector(dims, i % dims, (i + 1) % dims))
+            .collect();
+
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for worker in 0..4usize {
+                let idx_ref = &index;
+                let vecs_ref = &vectors;
+                handles.push(s.spawn(move || -> Result<()> {
+                    for i in (worker..total).step_by(4) {
+                        idx_ref.add_reserved((i + 1) as u64, &vecs_ref[i])?;
+                    }
+                    Ok(())
+                }));
+            }
+            for h in handles {
+                h.join().expect("thread join").expect("add_reserved");
+            }
+        });
+
+        assert_eq!(index.len(), total);
+        let hits = index.search(&vectors[0], 3).expect("search");
+        assert!(!hits.is_empty());
+        assert!(hits[0].similarity > 0.9);
     }
 }

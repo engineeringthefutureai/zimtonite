@@ -179,12 +179,24 @@ pub async fn run_index_job(config: &Config, args: &IndexArgs) -> Result<JobRecor
     if let Some(secs) = args.batch_probe_secs {
         options.batch_probe_interval = Duration::from_secs(secs.max(1));
     }
+    if let Some(conc) = args.concurrency {
+        options.embed_concurrency_per_endpoint = conc.clamp(1, 16);
+    }
+    if let Some(max_bs) = args.max_batch_size {
+        let clamped = max_bs.clamp(1, 1024);
+        options.max_embed_batch_size = clamped;
+        options.initial_embed_batch_size = options.initial_embed_batch_size.min(clamped);
+    }
+    if let Some(max_tok) = args.max_batch_tokens {
+        options.max_embed_batch_tokens = max_tok.clamp(512, 131_072);
+    }
 
     eprintln!(
-        "starting {} indexing for '{}' (threads={}, provider={}) ...",
+        "starting {} indexing for '{}' (threads={}, concurrency={}, provider={}) ...",
         args.mode.as_str(),
         args.book,
         options.worker_threads,
+        options.embed_concurrency_per_endpoint,
         args.provider.as_deref().unwrap_or("default")
     );
 

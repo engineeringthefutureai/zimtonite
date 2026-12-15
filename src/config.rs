@@ -111,6 +111,18 @@ pub struct IndexArgs {
     /// Interval in seconds between probes when batch embedding endpoints are offline.
     #[arg(long, env = "ZIMTONITE_EMBED_BATCH_PROBE_SECS", value_name = "SECS")]
     pub batch_probe_secs: Option<u64>,
+
+    /// Maximum concurrent in-flight Stage 3 embedding requests per healthy endpoint (1-16).
+    #[arg(long, env = "ZIMTONITE_EMBED_CONCURRENCY", value_name = "N")]
+    pub concurrency: Option<usize>,
+
+    /// Maximum chunks per Stage 3 embedding batch request (1-1024).
+    #[arg(long, env = "ZIMTONITE_EMBED_MAX_BATCH_SIZE", value_name = "N")]
+    pub max_batch_size: Option<usize>,
+
+    /// Maximum estimated tokens per Stage 3 embedding batch request (512-131072).
+    #[arg(long, env = "ZIMTONITE_EMBED_MAX_BATCH_TOKENS", value_name = "N")]
+    pub max_batch_tokens: Option<usize>,
 }
 
 /// Arguments for `zimtonite eval`.
@@ -450,6 +462,12 @@ admin_password_hash = "$argon2id$v=19$m=19456,t=2,p=1$abc$xyz"
             "http://gpu3:11435/v1",
             "--batch-probe-secs",
             "120",
+            "--concurrency",
+            "4",
+            "--max-batch-size",
+            "256",
+            "--max-batch-tokens",
+            "32768",
         ])
         .expect("index cli parses");
         match cli.command {
@@ -464,6 +482,9 @@ admin_password_hash = "$argon2id$v=19$m=19456,t=2,p=1$abc$xyz"
                     ]
                 );
                 assert_eq!(args.batch_probe_secs, Some(120));
+                assert_eq!(args.concurrency, Some(4));
+                assert_eq!(args.max_batch_size, Some(256));
+                assert_eq!(args.max_batch_tokens, Some(32768));
             }
             other => panic!("expected index subcommand, got {other:?}"),
         }
