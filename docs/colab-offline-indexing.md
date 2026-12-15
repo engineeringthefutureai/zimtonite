@@ -1,206 +1,304 @@
-# Offline Colab Semantic Indexing Architecture
+# Offline Colab Semantic Indexing
 
-Design outline for offloading Stage 3 (embedding generation) of large ZIM archives (such as full English Wikipedia) to transient high-VRAM GPU runtimes (for example, Google Colab RTX PRO 6000 Blackwell Server Edition) using offline sharded spool transfer — with **no HTTP tunnels**, **no 110 GB ZIM upload**, and full compatibility with Zimtonite's pointer-only index invariants.
+Design for offloading Stage 3 (embedding) of large ZIM archives, such as full
+English Wikipedia, to a transient Google Colab GPU runtime. The operator runs
+one command; no notebook, browser session, SSH, or HTTP tunnel is involved.
 
----
-
-## 1. Overview & Motivation
-
-Even with Stage 3 pipelining and local multi-GPU vLLM (`~150–200 chunks/s`, `~31k tokens/s`), full unfiltered English Wikipedia requires **~24–40 hours** on typical homelab GPUs. Google Colab Pro / Pro+ provides periodic access (e.g., ~20 hours/month) to **RTX PRO 6000 Blackwell** GPUs (96 GB GDDR7 VRAM, BF16 Tensor Cores), where a 300M-parameter model like `embeddinggemma` can sustain **150,000–350,000 tokens/s** — completing all of English Wikipedia in **~2–5 hours**.
-
-An **offline 3-phase shard workflow** avoids the pitfalls of exposing local/cloud HTTP tunnels:
-- **Zero ZIM upload:** Only extracted, text-only chunks (~4–6 GB zstd-compressed) leave the local machine — never the 110 GB image/video-heavy `.zim`.
-- **Zero tunnel / WAN RTT bottlenecks:** No ngrok/Cloudflare tunnel management, no bearer tokens exposed over public URLs, and 95–100% GPU saturation from local Colab NVMe storage.
-- **Global length sorting per shard:** Eliminates Transformer batch padding waste completely inside each 500k–1M-chunk shard.
-- **Natural disconnect tolerance:** Notebook execution checkpoints at shard boundaries directly to durable cloud storage (Drive/GCS), losing at most a few minutes if a Colab runtime recycles.
-- **Keyword index stays local & independent:** Tantivy BM25 (`--mode keyword`) can run locally in parallel on fast CPUs and merge cleanly via portable `zim_uuid`-derived `chunk_id`s.
+Status: implemented (`zimtonite index --external-embed`, `contrib/colab/`).
+Phase 0 throughput/parity measurements on real Colab hardware are still
+pending; numbers below marked *estimate* must be replaced with measured values.
 
 ---
 
-## 2. End-to-End Architecture
+## 1. Motivation & Viability
+
+Local Stage 3 on homelab GPUs runs at roughly 31k tokens/s. Full English
+Wikipedia is about 2.7–4.5B embedding tokens (2–3B after optional filters), so a
+local build takes 24–40 h — and every new Wikipedia ZIM (new `zim_uuid`) or
+`chunker_version` bump forces a full re-embed.
+
+Google AI Pro (~$20/month) includes ~200 Colab compute units (CU). The G4
+runtime (RTX PRO 6000 Blackwell Server Edition, 96 GB) is measured by third
+parties at ~10 CU/h, i.e. ~20 G4 hours per month. Not reserved: G4 comes from
+a shared pool and may be unavailable for minutes or hours.
+
+What matters for Zimtonite:
+
+- **VRAM is irrelevant.** A ~300M-parameter embedding model needs 1–2 GB.
+  The useful property is BF16 tensor throughput per compute unit, where G4
+  should beat L4 and A100 runtimes (verify in Phase 0).
+- **Throughput (estimate):** small encoders are usually CPU/tokenizer/launch
+  bound before they are FLOP bound, so plan for **60–150k tokens/s**, not the
+  theoretical 300k+. That is **5–12 h ≈ 50–120 CU** for full Wikipedia —
+  inside one Pro month, typically across 2–3 sessions.
+- **No tunnels, no ZIM upload.** Only the formatted chunk text (~4–6 GB zstd)
+  goes up and ~3–5 GB of f16 vectors come back.
+
+Non-goals: serving queries from Colab (query embeddings stay on the always-on
+local endpoint), running Colab as a `batch_url` behind a tunnel, LLM serving.
+
+---
+
+## 2. End-to-End Flow
 
 ```mermaid
 flowchart LR
-    subgraph Local["Local Fast CPU Machine (110 GB .zim)"]
-        ZIM[("wikipedia_en.zim")]
-        KW["zimtonite index --mode keyword"]
-        PREP["Phase 1: zimtonite spool-export"]
-        BUILD["Phase 3: zimtonite build-vectors"]
-        EXP["zimtonite export (.tar.zst)"]
-        ZIM --> KW
-        ZIM --> PREP
-        KW --> TANTIVY["tantivy/ (BM25 active)"]
-        BUILD --> VEC["vectors.usearch + manifest.json"]
-        TANTIVY --> EXP
-        VEC --> EXP
+    subgraph Local["Local machine (has the .zim)"]
+        IDX1["zimtonite index BOOK --external-embed<br/>Stage 1-2 + export shards, pause"]
+        DRV["contrib/colab/zt_colab.py run DIR<br/>(drives the colab CLI)"]
+        IDX2["zimtonite index BOOK --external-embed<br/>ingest vectors, Stage 4-5"]
+        IDX1 --> DRV --> IDX2
     end
-
-    subgraph Cloud["Google Colab Runtime (RTX PRO 6000 Blackwell)"]
-        STORE[("Drive / GCS Staging")]
-        NB["Phase 2: Colab Embed Notebook (BF16 + global length sort)"]
-        STORE -->|"chunks_XXXX.zst"| NB
-        NB -->|"vecs_XXXX.zst + sha256"| STORE
+    subgraph Colab["Colab G4 runtime (transient)"]
+        W["worker.py<br/>BF16 sentence-transformers"]
     end
-
-    PREP -->|"Upload ~4-6 GB + spool_manifest.json"| STORE
-    STORE -->|"Download ~3-5 GB (f16/i8) or ~15-20 GB (f32)"| BUILD
-    EXP --> K8S["Kubernetes Zimtonite Pod (zimtonite import)"]
+    DRV -- "colab upload chunks_NNNN + .ready" --> W
+    W -- "colab download vecs_NNNN" --> DRV
 ```
 
----
+One command wraps all three steps:
 
-## 3. Phase 1 — Local Data Preparation (`zimtonite spool-export`)
-
-Run on the machine holding the `.zim` archive. Stage 1 & deterministic chunking execute across `--threads` CPU workers without touching any embedding server.
-
-### Proposed CLI Shape
 ```bash
-zimtonite spool-export wikipedia_en_all_maxi_2026-08 \
-  --provider default-openai \
-  --batch-model google/embeddinggemma-2 \
-  --output /data/colab-export/wiki_en \
-  --shard-chunks 500000 \
-  --threads 16 \
-  [--skip-tables] [--skip-infoboxes] [--skip-lists] [--min-embed-tokens 40]
+contrib/colab/embed-book.sh wikipedia_en_all_maxi_2026-08 --max-units 120
 ```
 
-### Responsibilities
-1. **Deterministic portable extraction (`CURRENT_CHUNKER_VERSION = 3`):**
-   - Calls `chunk_article_for_zim` so every `chunk_id` is salted deterministically from `zim_uuid`, matching any local `--mode keyword` Tantivy index byte-for-byte.
-   - Inherits Chunker v3 boundaries (`800`-token target, `250` min section, deterministic splitting of oversized lists/paragraphs > `880` tokens).
-2. **Pre-formatted input strings:**
-   - Pre-applies `format_chunk_for_embedding` (`"{title} - {section}\n\n{text}"` or `"{title}\n\n{text}"`) and the provider's configured `doc_prefix` (e.g., `"title: none | text: "`) into the exported chunk text.
-   - *Design invariant:* The Colab script becomes completely model-format-agnostic — it embeds the exact `prompt` string stored in each shard without re-implementing Zimtonite title/prefix rules.
-3. **Optional Stage-3-only semantic filters (keeps BM25 intact):**
-   - `--skip-tables`: drops `ChunkKind::Table` rows from vector shards (already better handled by BM25).
-   - `--skip-infoboxes`: drops `ChunkKind::Infobox` key/value pairs (covered by BM25 + `Lead`).
-   - `--skip-lists`: drops `List of ...` / `Index of ...` / `Timeline of ...` / `Outline of ...` entries.
-   - `--min-embed-tokens <N>`: skips noisy micro-fragments from dense indexing.
-   - These flags cut Stage 3 work and final `vectors.usearch` footprint by **~30–40%** without affecting `CURRENT_CHUNKER_VERSION` or BM25 recall.
-4. **Reference parity samples:**
-   - Optionally embeds 5 diverse sample prompts via `--batch-url` (or online endpoint) and stores `(chunk_id, reference_f32_vector)` inside `spool_manifest.json` so Phase 2 can self-verify numerical parity before embedding millions of chunks.
-5. **Sharded compressed output:**
-   - Writes `chunks_0000.jsonl.zst` (or compact binary `ZMTCOL01`), ~500k chunks per shard (~120–180 MB compressed each, ~40–50 shards total → ~4–6 GB total), recording per-shard chunk counts and SHA-256 digests in `spool_manifest.json`.
+### One-time operator setup
 
----
-
-## 4. Phase 2 — Remote Colab Execution (Notebook Design)
-
-A standalone Python notebook (Jupyter / Colab) reads `spool_manifest.json` and `shards/` from Google Drive (or GCS / private HF repo).
-
-### Execution Loop per Run
-1. **Stage to local NVMe:** Copy `spool_manifest.json` and the next unfinished `chunks_XXXX` shard from Drive onto `/content/work/` so Drive FUSE latency never stalls I/O.
-2. **Pre-flight Parity Check (critical safety gate):**
-   - Load model weights in BF16 (e.g. `vllm.LLM(..., task="embed", dtype="bfloat16")` or `transformers` / `sentence-transformers` with FlashAttention-2).
-   - If `reference_samples` are present in `spool_manifest.json`, embed them, truncate to `dimensions` (`256`), L2-normalize, and verify **cosine similarity `>= 0.995`** against the local online server's reference vectors. Abort immediately on mismatch (prevents wasting hours on wrong pooling, prefix, weight variant, or Matryoshka truncation).
-3. **Global Length Sorting & Token-Budgeted Batching:**
-   - Read all ~500k records from the current shard into memory (~150–250 MB RAM).
-   - Sort records ascending by character/token length.
-   - Batch greedily by token budget (e.g., `max_batch_tokens = 32_768` or `65_536` within 96 GB VRAM), achieving near-zero Transformer padding overhead.
-4. **Context-Limit Recovery Parity:**
-   - Mirror Zimtonite's [`src/index/runner.rs`](../src/index/runner.rs) rule cleanly in Python: if any prompt exceeds `max_model_len` by `<= 10%`, truncate safely; if `> 10%`, split into non-overlapping sub-windows, embed each, and mean-pool + L2-normalize before final Matryoshka truncation.
-5. **Matryoshka Truncation & L2 Renormalization:**
-   - Explicitly slice full model output (e.g., `768` dims) down to `manifest.dimensions` (`256`) and re-normalize (`v / norm(v)`), matching `truncate_and_l2_normalize` in [`src/embed/math.rs`](../src/embed/math.rs).
-6. **Atomic Idempotent Shard Checkpointing:**
-   - Restore original `chunk_id` order (or store `(chunk_id, vector)` pairs — order is irrelevant once ingested by `chunk_id`).
-   - Write `/content/work/vecs_XXXX.<fmt>.zst.tmp` + SHA-256 sidecar, atomically move to Drive `vecs_XXXX.<fmt>.zst` upon shard completion, and update progress.
-   - On notebook restart after Colab timeout or quota reset, skip every shard whose `vecs_XXXX.<fmt>.zst` already passes SHA-256 / header verification on Drive.
-
----
-
-## 5. Phase 3 — Local Vector Ingestion & Activation (`zimtonite build-vectors`)
-
-Download `vecs_*.zst` back to the local machine (no ZIM interaction needed during ingestion if manifest checks pass).
-
-### Proposed CLI Shape
 ```bash
-zimtonite build-vectors wikipedia_en_all_maxi_2026-08 \
-  --input /data/colab-export/wiki_en \
-  --threads 16
+uv tool install google-colab-cli      # official CLI, Linux/macOS
+# open https://colab.research.google.com once and accept the Colab terms
+colab sessions                        # sign in (copy/paste code; token cached in keyring)
+huggingface-cli login                 # only if the model is gated (EmbeddingGemma is)
 ```
-
-### Responsibilities
-1. **Strict Manifest & Parity Guard:**
-   - Verify `spool_manifest.json` matches the target book's `zim_uuid`, `CURRENT_CHUNKER_VERSION`, active online provider's `adapter`, `model_id`, `dimensions`, `query_prefix`, and `doc_prefix`.
-   - Refuse ingestion on mismatch (preserving the **one-model-per-index** invariant) unless the operator explicitly accepts and switches the book's `provider_id`.
-   - Verify SHA-256 checksums and total chunk count across all shards.
-2. **Parallel HNSW Construction:**
-   - Stream vector shards directly into [`VectorBookIndex`](../src/index/vector_store.rs) using `reserve_capacity_and_threads(total_vectors, worker_threads)` and parallel `add_reserved(chunk_id, &vec)` across `worker_threads` (eliminating the need to write a 20 GB uncompressed intermediate `.vecs` spool).
-   - Quantize to `i8` (or configured `VectorQuantization`) during HNSW insertion.
-3. **Verification & Atomic Activation:**
-   - Save staged `vectors.usearch`, write staged `manifest.json`, verify `VectorBookIndex::view(...)` mmap open + probe query, and promote atomically to `indexes/<book>/`.
-   - If `indexes/<book>/tantivy/` already exists (e.g. from parallel `--mode keyword`), transition `books.index_status` to `IndexStatus::Semantic` (otherwise `IndexStatus::None` until keyword finishes, matching Stage 5 logic in [`src/index/runner.rs`](../src/index/runner.rs#L2045-L2082)).
-4. **Bundle Export to Kubernetes:**
-   - Once complete, clean up the temporary export directory and bundle via `zimtonite export wikipedia_en_all_maxi_2026-08 --output .../wiki.tar.zst --parts all`, then `zimtonite import` into Kubernetes.
 
 ---
 
-## 6. Transfer Formats & Data Sizes
+## 3. Phase 1 — Export (`zimtonite index --external-embed`)
+
+`--external-embed` is a flag on the normal durable **Full-mode** job; it does
+not add a separate pipeline. Stage 1 (scan) and Stage 2 (Tantivy + chunk spool)
+run unchanged, and keyword search goes live at the end of Stage 2 as usual.
+
+Stage 3 is then replaced by the *external embed* path:
+
+1. **Export (once per job).** If `spool/<job_id>.colab/spool_manifest.json` is
+   missing, stream the existing chunk spool into shards:
+   - `chunks_NNNN.jsonl.zst` — one JSON object per line:
+     `{"id": <chunk_id u64>, "n": <estimated tokens>, "p": "<prompt>"}`.
+   - `p` is the exact string the HTTP path would send:
+     `doc_prefix + format_chunk_for_embedding(record)`. The Colab worker is
+     therefore format-agnostic and never re-implements title/prefix rules.
+   - Default shard size: `--external-shard-chunks 200000` (~60 MB in,
+     ~100 MB of vectors out). Small shards keep `colab upload`/`download`
+     reliable and lose little work when a runtime is reclaimed.
+   - **Reference samples for parity:** 32 prompts spread across the spool are
+     embedded through the provider's **online** `base_url` (the endpoint that
+     will embed queries in production) and stored as f32 vectors. If the
+     endpoint is unreachable the export still succeeds without samples, and
+     the worker refuses to run unless `--allow-no-parity` is passed.
+   - The manifest is written last (atomic rename), so its presence marks a
+     complete export.
+2. **Ingest available vector shards** (in shard order, see Phase 3).
+3. If shards are missing, **pause** the job with
+   `awaiting external vectors: K/M shards ingested (export dir: …)`.
+   Keyword search keeps working while paused.
+
+The flag is persisted in the job checkpoint (`external_embed: true`), so a later
+resume (CLI or admin UI) does not silently fall back to HTTP embedding.
+
+Only the `openai-compatible` adapter is accepted: the Gemini model cannot run
+on Colab.
 
 ### `spool_manifest.json`
+
 ```json
 {
   "format_version": 1,
+  "job_id": "…",
   "book_slug": "wikipedia_en_all_maxi_2026-08",
-  "zim_uuid": "a1b2c3d4-...",
+  "zim_uuid": "…",
   "chunker_version": 3,
+  "adapter": "openai-compatible",
   "model_id": "google/embeddinggemma-2",
   "dimensions": 256,
   "normalization": "l2",
   "query_prefix": "task: search result | query: ",
   "doc_prefix": "title: none | text: ",
   "vector_format": "f16",
-  "filters": {
-    "skip_tables": true,
-    "skip_infoboxes": true,
-    "skip_lists": true,
-    "min_embed_tokens": 40
-  },
   "total_chunks": 12500000,
+  "total_tokens_estimated": 2400000000,
+  "shard_chunks": 200000,
   "shards": [
-    {
-      "index": 0,
-      "chunks_file": "chunks_0000.bin.zst",
-      "chunks_count": 500000,
-      "chunks_sha256": "...",
-      "vectors_file": "vecs_0000.f16.zst",
-      "vectors_sha256": null
-    }
+    { "index": 0, "chunks_file": "chunks_0000.jsonl.zst", "chunks_count": 200000,
+      "tokens_estimated": 38000000, "vectors_file": "vecs_0000.f16.zst" }
   ],
   "reference_samples": [
-    { "chunk_id": 12345, "prompt": "...", "vector_f32": [0.012, -0.045, "..."] }
+    { "chunk_id": 123, "prompt": "title: none | text: …", "vector": [0.01, …] }
   ]
 }
 ```
 
-### Compact Chunk & Vector Formats
-
-| Artifact | Recommended Wire Format | Est. Full-Wikipedia Size | Rationale |
-| :--- | :--- | :---: | :--- |
-| **Chunk shard (`chunks_XXXX`)** | `zstd`-compressed JSONL (`{"id": u64, "t": u16, "p": str}`) **or** framed binary (`chunk_id: u64`, `tokens: u16`, `len: u32`, `utf8_prompt`) | **~3.5 – 6.0 GB** | JSONL+zstd is trivial to read in Python (`zstandard` + `orjson`); framed binary is even faster |
-| **Vector shard (`vecs_XXXX` — `f16`)** | Header (`ZMTV1601` + `dims: u32`) + packed `[u64 chunk_id, f16[dims]]` compressed with `zstd` | **~4.5 – 6.5 GB** | Half the size of `f32` (`~15–20 GB`) with negligible precision loss prior to `i8` `usearch` quantization |
-| **Vector shard (`vecs_XXXX` — `f32`)** | Existing `ZMTVEC01` ([`src/index/spool.rs`](../src/index/spool.rs#L260)) wrapped in `zstd` | **~10 – 14 GB** (compressed) | Exact bit-level compatibility with existing `VectorSpoolReader` |
-
-*(Wait on transfer size: for ~12.5M filtered `256-d` vectors, `f16 + zstd` keeps **upload + download under ~11 GB total**.)*
+No secrets ever appear in the manifest.
 
 ---
 
-## 7. Architectural Invariants & Risks
+## 4. Phase 2 — Colab Run (`contrib/colab/zt_colab.py`)
 
-1. **Online vs. Batch Model Parity (Critical):**
-   - Query-time searches in Kubernetes use the configured `online` embedding endpoint (e.g., `ollama` GGUF Q8_0/Q4_0 or local `llama.cpp` / `vLLM`), whereas Colab runs Hugging Face / vLLM BF16 weights.
-   - **Rule:** If Colab runs `google/embeddinggemma-300m` BF16 while Kubernetes serves a heavily quantized GGUF or slightly different checkpoint, verify cosine similarity between their outputs (`>= 0.98–0.99`) before committing a full build — `reference_samples` catches this automatically in Phase 2's pre-flight check.
-2. **Prefix & Matryoshka Consistency:**
-   - Pre-applying `doc_prefix` in `spool-export` avoids prefix drift on the document side, and Phase 3 validates `query_prefix` + `dimensions` against the serving provider manifest.
-3. **Pointer-Only & Security Hygiene:**
-   - Temporary exported shards contain article text (`prompt`), so treat the export folder and Colab Drive directory as ephemeral build artifacts (`spool/`) and delete them once `build-vectors` activates `vectors.usearch`.
-   - Never embed API keys or DB credentials inside `spool_manifest.json` or the notebook.
+A stdlib-only Python driver that runs on the operator's machine and drives the
+official `colab` CLI. It uses only `colab new/install/upload/exec/download/rm/
+stop/usage` — the "Colab way" — with no SSH and no tunnels.
+
+```bash
+python3 contrib/colab/zt_colab.py run spool/<job_id>.colab \
+  --gpu G4 --max-units 120 --hf-model google/embeddinggemma-300m
+```
+
+### Driver loop
+
+1. **Pre-flight:** check `colab` is installed and authenticated, read
+   `colab usage` (balance, rate). Stop any session a previous run left behind
+   (recorded in `colab_state.json`). Compute the remaining shard list from
+   locally verified `vecs_NNNN.f16.zst` files.
+2. **Provision:** `colab new -s zt-<id> --gpu G4`, retrying while the pool is
+   empty for up to `--wait-gpu-mins`. A `finally` block and SIGINT/SIGTERM
+   handlers always run `colab stop -s zt-<id>`.
+3. **Setup:** `colab install sentence-transformers zstandard`, upload
+   `worker.py`, the manifest, a `todo.json` shard list and (if present) the
+   local Hugging Face token as a file the worker reads once and deletes.
+4. **Launch detached:** a short `colab exec` starts `worker.py` as a detached
+   subprocess on the VM, so no long-lived websocket is needed (the CLI idle
+   timeout defaults to 30 s and the runtime proxy token expires after 1 h).
+5. **Pipeline:** keep `--ahead` (default 3) input shards uploaded ahead of the
+   GPU. Each upload is followed by a `chunks_NNNN.ready` marker holding the
+   file's SHA-256; the worker verifies it before use. Every `--poll` seconds a
+   tiny `colab exec` reads the worker's `status.json` (this also counts as
+   kernel activity). Finished `vecs_NNNN.f16.zst` files are downloaded,
+   checked against the worker-reported SHA-256 and record count, renamed
+   atomically into the export dir, and removed from the VM.
+6. **Stop conditions:** all shards done; worker error (e.g. parity failure);
+   compute-unit budget `--max-units` reached (the worker is asked to finish
+   its current shard first); or Ctrl-C. In every case the VM is stopped.
+7. **Resume:** simply rerun the same command. Verified shards are skipped, so
+   the 24 h session cap, a reclaimed runtime, a dropped laptop connection or
+   "no G4 available" only cost the in-flight shard.
+
+Safety nets when the driver dies without running its `finally` block: the
+worker exits after `--idle-exit-mins` (default 15) without new input, which
+lets Colab reclaim the idle VM; the next driver run stops the recorded
+session; `zt_colab.py cleanup` stops it manually.
+
+### Worker (`contrib/colab/worker.py`)
+
+- Loads the model once in BF16 with `sentence-transformers`
+  (`model_kwargs={"torch_dtype": torch.bfloat16}`); EmbeddingGemma does not
+  support fp16 activations.
+- **Parity gate (critical):** embeds the manifest's `reference_samples`,
+  applies Matryoshka truncation + L2 normalization, and aborts unless every
+  cosine similarity is `>= --parity-min` (default 0.99). This catches wrong
+  checkpoints, pooling, prefixes, or dimensions before hours are spent, and
+  also checks BF16 Colab weights against the quantized GGUF/llama.cpp model
+  that embeds queries locally.
+- Per shard: verify SHA-256, decode, compute real token lengths with the
+  model tokenizer, sort by length (sentence-transformers also sorts within
+  each `encode` call) and encode with `--batch-size`.
+- **Context overflow:** mirrors `embed_batch_resilient` in
+  `src/index/runner.rs`. Prompts within 10% over `max_seq_length` are
+  truncated; longer ones have their prefix removed, the body split into
+  equal non-overlapping windows, each window re-prefixed and embedded, then
+  mean-pooled and L2-normalized.
+- **Matryoshka:** slice to `dimensions`, renormalize (same as
+  `truncate_and_l2_normalize` in `src/embed/math.rs`), write f16.
+- Writes `vecs_NNNN.f16.zst` and a `vecs_NNNN.json` sidecar (SHA-256, count,
+  tokens, seconds) atomically; updates `status.json` with throughput.
+- `--fake` mode produces deterministic hash vectors without torch, used by
+  the local end-to-end test with a fake `colab` CLI.
+
+### Vector shard format (`vecs_NNNN.f16.zst`)
+
+zstd-compressed, little-endian:
+
+| Field | Type |
+| --- | --- |
+| magic | `ZMTCV001` (8 bytes) |
+| dims | `u32` |
+| dtype | `u32` (`1` = f16, `2` = f32) |
+| count | `u64` |
+| records | `count × (chunk_id: u64, vector: dims × dtype)` |
+
+Records may be in any order; ingest re-orders them by chunk id.
 
 ---
 
-## 8. Future Implementation Checklist
+## 5. Phase 3 — Ingest & Activate (`zimtonite index --external-embed`, again)
 
-1. **Stage-3 semantic filters** (`--skip-tables`, `--skip-infoboxes`, `--skip-lists`, `--min-embed-tokens`) usable cleanly in both `zimtonite index` and `zimtonite spool-export`.
-2. **`zimtonite spool-export` subcommand** emitting `spool_manifest.json`, sharded `chunks_XXXX` files, and optional live `reference_samples`.
-3. **Reference Colab notebook** (`contrib/colab_embed.ipynb` or script) with Drive sync, pre-flight cosine parity gate, `vllm`/`transformers` BF16 batching, global length sort, context-overflow guard, `f16`+`zstd` output, and atomic shard resume.
-4. **`zimtonite build-vectors` subcommand** verifying `spool_manifest.json` + shard checksums, ingesting `vecs_XXXX` via parallel `VectorBookIndex`, and activating staged `vectors.usearch` + `manifest.json`.
+Re-running the same command resumes the paused job:
+
+1. Validate `spool_manifest.json` against the job: `job_id`, `zim_uuid`,
+   `chunker_version`, `model_id`, `dimensions`, `doc_prefix` and
+   `query_prefix` must equal the current provider and binary. Any mismatch
+   is a hard error (**one model per index**).
+2. For each shard in order, starting at the one holding
+   `checkpoint.chunks_embedded`:
+   - decode the vector shard; require matching `dims`, a record count equal
+     to the chunk shard's count, **exactly the same chunk-id set** as the
+     chunk shard, finite values and unit norm (±1e-2);
+   - append vectors to the existing `.vecs` spool in chunk order and
+     checkpoint `chunks_embedded` after each shard (durable and resumable).
+3. When every shard is ingested, continue with the **existing** Stage 4
+   (parallel usearch HNSW build) and Stage 5 (verify, write manifest,
+   activate, delete spool). Stage 5 also deletes `spool/<job_id>.colab/`,
+   which holds article text, preserving the pointer-only invariant.
+
+Because Stage 2 built Tantivy in the same Full job, every vector `chunk_id`
+resolves through `TantivyBookIndex::lookup_pointers` by construction.
+
+---
+
+## 6. Phase 0 — Validation on Real Colab Hardware (pending)
+
+Run once before the full Wikipedia build (about 1–2 G4 hours):
+
+```bash
+zimtonite index wikipedia_en_100_full_2026-11 --external-embed --reindex
+python3 contrib/colab/zt_colab.py run spool/<job_id>.colab --gpu G4 --max-units 20
+```
+
+Record and write back into this document:
+
+| Question | Why |
+| --- | --- |
+| Tokens/s and CU/h on G4 (and L4 for comparison) | Real cost of full Wikipedia; go/no-go at ≥ 60k tok/s |
+| Parity min cosine vs local serving endpoint | Must be ≥ 0.99 |
+| Does a detached worker survive > 1 h with only polling execs? | Long shards depend on it |
+| Upload/download speed and reliability for 60–150 MB files | Pipelining depth, shard size |
+| VM disk space, outbound HF download | Sanity |
+| Behaviour when G4 is unavailable | Retry policy |
+| `zimtonite eval` recall vs. a locally embedded index | Same chunk ids; recall within noise |
+
+---
+
+## 7. Risks & Invariants
+
+1. **Online vs batch model parity:** guarded by the reference-sample gate.
+   Queries are still embedded by the local online endpoint.
+2. **Prefix & Matryoshka consistency:** the prompt is built by Rust and the
+   manifest is validated on ingest.
+3. **Pointer-only:** the export directory lives under `spool/` and is deleted
+   in Stage 5. Copies on the Colab VM are removed by the driver as each shard
+   completes and disappear when the VM is stopped.
+4. **Secrets:** the manifest and logs never contain API keys. The optional
+   Hugging Face token is uploaded to the user's own VM as a file and deleted
+   by the worker once it has been read.
+5. **Colab terms:** the workflow uses only the official CLI. No SSH,
+   remote desktop or tunnels.
+6. **Compute-unit burn:** budget cap, always-stop `finally` block, worker
+   idle exit, leftover-session cleanup.
+
+### Deferred
+
+- Stage-3-only semantic filters (`--skip-tables`, `--skip-infoboxes`,
+  `--skip-lists`, `--min-embed-tokens`). They change dense recall, must be
+  recorded in the index manifest, and need an eval run before adoption.
+- A vLLM backend in `worker.py` if Phase 0 shows sentence-transformers is
+  tokenizer-bound.
+- Mixing engines inside one job (some shards on Colab, the rest over HTTP).
