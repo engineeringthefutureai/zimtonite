@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::error::{Result, ZimtoniteError};
-use crate::types::{IndexManifest, ProviderConfig, CURRENT_CHUNKER_VERSION};
+use crate::types::{IndexManifest, JobMode, ProviderConfig, CURRENT_CHUNKER_VERSION};
 
 /// Filename of the per-book index manifest.
 pub const MANIFEST_FILENAME: &str = "manifest.json";
@@ -20,6 +20,16 @@ pub fn book_index_dir(indexes_dir: &Path, slug: &str) -> PathBuf {
 /// Returns the staging directory `indexes/<slug>.staging/`.
 pub fn book_staging_dir(indexes_dir: &Path, slug: &str) -> PathBuf {
     indexes_dir.join(format!("{slug}.staging"))
+}
+
+/// Returns the isolated staging directory for a specific [`JobMode`], allowing
+/// `keyword` and `semantic` jobs on the same book to run concurrently.
+pub fn book_staging_dir_for_mode(indexes_dir: &Path, slug: &str, mode: JobMode) -> PathBuf {
+    match mode {
+        JobMode::Full => book_staging_dir(indexes_dir, slug),
+        JobMode::KeywordOnly => indexes_dir.join(format!("{slug}.staging-keyword")),
+        JobMode::SemanticOnly => indexes_dir.join(format!("{slug}.staging-semantic")),
+    }
 }
 
 /// Returns the manifest path inside `book_dir`.

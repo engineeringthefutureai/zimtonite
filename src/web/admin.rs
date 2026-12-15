@@ -25,8 +25,8 @@ use uuid::Uuid;
 use crate::app::parse_url_list;
 use crate::config::Config;
 use crate::types::{
-    BookRecord, JobProgressEvent, JobRecord, JobStage, JobStatus, ProviderAdapter, ProviderConfig,
-    SearchHit,
+    BookRecord, JobMode, JobProgressEvent, JobRecord, JobStage, JobStatus, ProviderAdapter,
+    ProviderConfig, SearchHit,
 };
 use crate::web::auth::{
     build_session_cookie, check_admin_auth, clear_session_cookie, generate_mcp_token,
@@ -529,6 +529,8 @@ struct LibraryQuery {
 struct IndexActionForm {
     _csrf: Option<String>,
     provider_id: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
     reindex: Option<String>,
 }
 
@@ -679,13 +681,18 @@ async fn library_page<B: AdminBackend + LibraryBackend>(
                                 }
                                 td class="table-num" {
                                     div class="cluster" style="justify-content: flex-end;" {
-                                        form method="post" action=(format!("/admin/library/{slug_enc}/index")) {
+                                        form method="post" action=(format!("/admin/library/{slug_enc}/index")) class="cluster" {
                                             input type="hidden" name="_csrf" value=(&session.csrf_token);
                                             @if let Some(first_p) = providers.first() {
                                                 input type="hidden" name="provider_id" value=(&first_p.id);
                                             }
                                             @let is_reindex = book.index_status != crate::types::IndexStatus::None;
                                             input type="hidden" name="reindex" value=(if is_reindex { "true" } else { "false" });
+                                            select name="mode" aria-label="Indexing mode" class="select" style="width: auto; min-height: 30px; padding: 2px 8px;" {
+                                                option value="full" selected { "Full" }
+                                                option value="keyword" { "Keyword" }
+                                                option value="semantic" { "Semantic" }
+                                            }
                                             button type="submit" class="btn btn-secondary btn-sm" {
                                                 @if is_reindex { "Reindex" } @else { "Index" }
                                             }
@@ -737,12 +744,17 @@ fn render_admin_book_card(
                 (format_bytes(book.size_bytes)) " · " (format_int(book.article_count)) " articles"
             }
             div class="card-footer" {
-                form method="post" action=(format!("/admin/library/{slug_enc}/index")) {
+                form method="post" action=(format!("/admin/library/{slug_enc}/index")) class="cluster" {
                     input type="hidden" name="_csrf" value=(csrf_token);
                     @if let Some(first_p) = providers.first() {
                         input type="hidden" name="provider_id" value=(&first_p.id);
                     }
                     input type="hidden" name="reindex" value=(if is_reindex { "true" } else { "false" });
+                    select name="mode" aria-label="Indexing mode" class="select" style="width: auto; min-height: 30px; padding: 2px 8px;" {
+                        option value="full" selected { "Full" }
+                        option value="keyword" { "Keyword" }
+                        option value="semantic" { "Semantic" }
+                    }
                     button type="submit" class="btn btn-secondary btn-sm" {
                         @if is_reindex { "Reindex" } @else { "Index" }
                     }
@@ -766,10 +778,17 @@ async fn library_start_index<B: AdminBackend + LibraryBackend>(
     }
     let reindex = form.reindex.as_deref() == Some("true");
     let provider = form.provider_id.as_deref().filter(|s| !s.is_empty());
+    let mode = match form.mode.as_deref() {
+        Some(raw) => match raw.parse::<JobMode>() {
+            Ok(m) => m,
+            Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+        },
+        None => JobMode::Full,
+    };
 
     match state
         .backend
-        .start_index_job(&slug, provider, reindex)
+        .start_index_job_with_mode(&slug, provider, mode, reindex)
         .await
     {
         Ok(job) => Redirect::to(&format!("/admin/jobs/{}", job.id)).into_response(),
@@ -1519,6 +1538,7 @@ async fn job_events_sse<B: AdminBackend + LibraryBackend>(
             job_id: job.id,
             book_id: job.book_id,
             book_slug: job.book_slug,
+            mode: job.mode,
             stage: job.stage,
             status: job.status,
             items_done: job.items_done,

@@ -8,7 +8,7 @@ use clap::{Args, Parser, Subcommand};
 use serde::Deserialize;
 
 use crate::error::{Result, ZimtoniteError};
-use crate::types::SearchMode;
+use crate::types::{JobMode, SearchMode};
 
 /// Default HTTP bind address for `zimtonite serve`.
 pub const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8080";
@@ -94,6 +94,14 @@ pub struct IndexArgs {
     /// overriding the provider's online URL for Stage 3 indexing only.
     #[arg(long = "batch-url", value_delimiter = ',', value_name = "URL")]
     pub batch_urls: Vec<String>,
+
+    /// Indexing scope (`full`, `keyword`, or `semantic`).
+    #[arg(long, default_value = "full", value_name = "MODE")]
+    pub mode: JobMode,
+
+    /// Worker thread count for parallel ZIM chunk extraction in Stage 2 / streaming Stage 3.
+    #[arg(long, env = "ZIMTONITE_INDEX_THREADS", value_name = "N")]
+    pub threads: Option<usize>,
 
     /// Interval in seconds between probes when batch embedding endpoints are offline.
     #[arg(long, env = "ZIMTONITE_EMBED_BATCH_PROBE_SECS", value_name = "SECS")]

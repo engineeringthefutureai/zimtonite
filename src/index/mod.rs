@@ -11,9 +11,10 @@ pub mod watcher;
 
 pub use batch_pool::{BatchEndpoint, BatchEndpointPool};
 pub use manifest::{
-    activate_staging_dir, book_index_dir, book_staging_dir, manifest_path, promote_staging_item,
-    read_manifest, verify_manifest, verify_provider_matches_manifest, write_manifest_atomic,
-    MANIFEST_FILENAME, TANTIVY_SUBDIR, VECTORS_FILENAME,
+    activate_staging_dir, book_index_dir, book_staging_dir, book_staging_dir_for_mode,
+    manifest_path, promote_staging_item, read_manifest, verify_manifest,
+    verify_provider_matches_manifest, write_manifest_atomic, MANIFEST_FILENAME, TANTIVY_SUBDIR,
+    VECTORS_FILENAME,
 };
 pub use runner::{
     active_index_exists, CancellationToken, JobCheckpoint, JobControl, JobControlSignal, JobRunner,
@@ -43,11 +44,15 @@ use crate::types::JobRecord;
 pub async fn run_index_job(config: &Config, args: &IndexArgs) -> Result<JobRecord> {
     let runtime = AppRuntime::open(config.clone())?;
     let mut options = JobRunnerOptions {
+        mode: args.mode,
         confirm_cost: args.confirm_cost,
         max_cost_usd: args.max_cost_usd,
         reindex: args.reindex,
         ..Default::default()
     };
+    if let Some(threads) = args.threads {
+        options.worker_threads = threads.clamp(1, 32);
+    }
     if let Some(secs) = args.batch_probe_secs {
         options.batch_probe_interval = std::time::Duration::from_secs(secs.max(1));
     }

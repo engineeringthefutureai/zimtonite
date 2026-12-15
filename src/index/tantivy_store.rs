@@ -17,8 +17,8 @@ use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy};
 use crate::error::{Result, ZimtoniteError};
 use crate::types::{ChunkKind, ChunkPointer, ExtractedChunk};
 
-/// Default Tantivy writer heap size (64 MiB).
-pub const DEFAULT_TANTIVY_HEAP_BYTES: usize = 64 * 1024 * 1024;
+/// Default Tantivy writer heap size (128 MiB).
+pub const DEFAULT_TANTIVY_HEAP_BYTES: usize = 128 * 1024 * 1024;
 
 /// A single BM25 search hit containing only the stored pointer and score.
 #[derive(Debug, Clone, Copy, PartialEq)]

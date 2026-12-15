@@ -42,9 +42,9 @@ use crate::search::{
     SearchEngineConfig, SearchService,
 };
 use crate::types::{
-    BookRecord, ChunkKind, ChunkPointer, ExtractedChunk, IndexStatus, JobProgressEvent, JobRecord,
-    JobStage, JobStatus, ProviderAdapter, ProviderConfig, SearchHit, SearchMode, SearchQuery,
-    SearchResponse,
+    BookRecord, ChunkKind, ChunkPointer, ExtractedChunk, IndexStatus, JobMode, JobProgressEvent,
+    JobRecord, JobStage, JobStatus, ProviderAdapter, ProviderConfig, SearchHit, SearchMode,
+    SearchQuery, SearchResponse,
 };
 use crate::web::backend::{
     read_proc_rss_bytes, AdminBackend, ArticleInfobox, BatchEndpointProbe, BookDiskUsage,
@@ -282,13 +282,14 @@ impl JobStore for DbJobStore {
         self.db.get_job(job_id)
     }
 
-    fn find_resumable_job(&self, book_id: u32) -> Result<Option<JobRecord>> {
+    fn find_resumable_job(&self, book_id: u32, mode: JobMode) -> Result<Option<JobRecord>> {
         let jobs = self.db.list_jobs(Some(book_id), None)?;
         Ok(jobs.into_iter().find(|j| {
-            matches!(
-                j.status,
-                JobStatus::Queued | JobStatus::Running | JobStatus::Paused
-            )
+            j.mode == mode
+                && matches!(
+                    j.status,
+                    JobStatus::Queued | JobStatus::Running | JobStatus::Paused
+                )
         }))
     }
 
@@ -963,10 +964,14 @@ impl AppRuntime {
         self.job_controls.lock().await.insert(job.id, control);
 
         let mut options = JobRunnerOptions {
+            mode: job.mode,
             confirm_cost,
             reindex: false,
             ..Default::default()
         };
+        if let Some(threads) = env_index_threads() {
+            options.worker_threads = threads;
+        }
         if let Some(probe_interval) = env_batch_probe_interval() {
             options.batch_probe_interval = probe_interval;
         }
@@ -1267,15 +1272,35 @@ impl AdminBackend for AppRuntime {
         provider_id: Option<&str>,
         reindex: bool,
     ) -> Result<JobRecord> {
+        self.start_index_job_with_mode(slug, provider_id, JobMode::Full, reindex)
+            .await
+    }
+
+    async fn start_index_job_with_mode(
+        &self,
+        slug: &str,
+        provider_id: Option<&str>,
+        mode: JobMode,
+        reindex: bool,
+    ) -> Result<JobRecord> {
         let book = self
             .db
             .get_book_by_slug(slug)?
             .ok_or_else(|| ZimtoniteError::NotFound(format!("book '{slug}'")))?;
 
-        let requested_provider = provider_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        let requested_provider = match mode {
+            JobMode::KeywordOnly => None,
+            JobMode::Full | JobMode::SemanticOnly => provider_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        };
+
+        if mode == JobMode::SemanticOnly && requested_provider.is_none() {
+            return Err(ZimtoniteError::Validation(
+                "semantic indexing requires an embedding provider".to_string(),
+            ));
+        }
 
         if let Some(ref pid) = requested_provider {
             if self.db.get_provider(pid)?.is_none() {
@@ -1289,11 +1314,12 @@ impl AdminBackend for AppRuntime {
         let existing_jobs = self.db.list_jobs(Some(book.id), None)?;
         for j in &existing_jobs {
             if controls.contains_key(&j.id)
+                && j.mode.overlaps(mode)
                 && matches!(j.status, JobStatus::Running | JobStatus::Queued)
             {
                 return Err(ZimtoniteError::Conflict(format!(
-                    "indexing job {} is already active for '{}'",
-                    j.id, book.slug
+                    "{} indexing job {} is already active for '{}'",
+                    j.mode, j.id, book.slug
                 )));
             }
         }
@@ -1301,10 +1327,12 @@ impl AdminBackend for AppRuntime {
 
         if reindex {
             for j in &existing_jobs {
-                if matches!(
-                    j.status,
-                    JobStatus::Queued | JobStatus::Running | JobStatus::Paused
-                ) {
+                if j.mode.overlaps(mode)
+                    && matches!(
+                        j.status,
+                        JobStatus::Queued | JobStatus::Running | JobStatus::Paused
+                    )
+                {
                     let _ = self.db.update_job_status(
                         j.id,
                         JobStatus::Cancelled,
@@ -1316,10 +1344,11 @@ impl AdminBackend for AppRuntime {
 
         let job = if !reindex {
             if let Some(mut resumable) = existing_jobs.into_iter().find(|j| {
-                matches!(
-                    j.status,
-                    JobStatus::Queued | JobStatus::Running | JobStatus::Paused
-                )
+                j.mode == mode
+                    && matches!(
+                        j.status,
+                        JobStatus::Queued | JobStatus::Running | JobStatus::Paused
+                    )
             }) {
                 resumable.status = JobStatus::Queued;
                 if requested_provider.is_some() {
@@ -1329,10 +1358,10 @@ impl AdminBackend for AppRuntime {
                 self.db.update_job(&resumable)?;
                 resumable
             } else {
-                create_initial_job(&self.db, &book, requested_provider.as_deref())?
+                create_initial_job(&self.db, &book, mode, requested_provider.as_deref())?
             }
         } else {
-            create_initial_job(&self.db, &book, requested_provider.as_deref())?
+            create_initial_job(&self.db, &book, mode, requested_provider.as_deref())?
         };
 
         self.spawn_index_runner(book, job.clone(), false).await?;
@@ -1505,6 +1534,7 @@ impl AdminBackend for AppRuntime {
             id: Uuid::new_v4(),
             book_id: book.id,
             book_slug: book.slug.clone(),
+            mode: JobMode::Full,
             provider_id: None,
             stage: JobStage::Scan,
             status: JobStatus::Running,
@@ -2147,10 +2177,12 @@ fn resolve_book_sync(db: &Database, slug_or_filename: &str) -> Result<Option<Boo
 fn create_initial_job(
     db: &Database,
     book: &BookRecord,
+    mode: JobMode,
     provider_id: Option<&str>,
 ) -> Result<JobRecord> {
     let now = Utc::now();
     let ckpt = JobCheckpoint {
+        mode,
         stage: Some(JobStage::Scan),
         current_batch_size: 32,
         ..Default::default()
@@ -2159,6 +2191,7 @@ fn create_initial_job(
         id: Uuid::new_v4(),
         book_id: book.id,
         book_slug: book.slug.clone(),
+        mode,
         provider_id: provider_id.map(str::to_string),
         stage: JobStage::Scan,
         status: JobStatus::Queued,
@@ -2307,6 +2340,12 @@ fn env_batch_probe_interval() -> Option<Duration> {
         .map(Duration::from_secs)
 }
 
+fn env_index_threads() -> Option<usize> {
+    env_non_empty("ZIMTONITE_INDEX_THREADS")
+        .and_then(|s| s.parse::<usize>().ok())
+        .map(|n| n.clamp(1, 32))
+}
+
 fn file_size_or_zero(path: &Path) -> u64 {
     std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
@@ -2410,6 +2449,7 @@ async fn download_zim_to_dir(
                 job_id: job.id,
                 book_id: job.book_id,
                 book_slug: job.book_slug.clone(),
+                mode: job.mode,
                 stage: job.stage,
                 status: job.status,
                 items_done: downloaded,

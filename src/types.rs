@@ -433,6 +433,60 @@ pub struct IndexManifest {
     pub created_at: DateTime<Utc>,
 }
 
+/// Pipeline execution mode for an indexing job.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobMode {
+    /// End-to-end 5-stage indexing (Scan -> Keyword -> Embed -> Vector -> Activate).
+    #[default]
+    Full,
+    /// Build and activate only the Tantivy BM25 + title keyword index (skips embedding spool).
+    KeywordOnly,
+    /// Embed ZIM articles directly and build/activate the usearch HNSW vector index + manifest.
+    SemanticOnly,
+}
+
+impl JobMode {
+    /// Canonical lowercase string representation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::KeywordOnly => "keyword",
+            Self::SemanticOnly => "semantic",
+        }
+    }
+
+    /// Returns `true` if two job modes write conflicting staging/output targets on the same book.
+    pub const fn overlaps(self, other: Self) -> bool {
+        matches!((self, other), (Self::Full, _) | (_, Self::Full))
+            || matches!(
+                (self, other),
+                (Self::KeywordOnly, Self::KeywordOnly) | (Self::SemanticOnly, Self::SemanticOnly)
+            )
+    }
+}
+
+impl fmt::Display for JobMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for JobMode {
+    type Err = ZimtoniteError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "full" | "all" => Ok(Self::Full),
+            "keyword" | "keyword_only" | "bm25" => Ok(Self::KeywordOnly),
+            "semantic" | "semantic_only" | "embed" | "vector" => Ok(Self::SemanticOnly),
+            other => Err(ZimtoniteError::Validation(format!(
+                "unknown job mode: {other}"
+            ))),
+        }
+    }
+}
+
 /// Five durable stages of an indexing job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -561,6 +615,9 @@ pub struct JobRecord {
     pub book_id: u32,
     /// Target book slug.
     pub book_slug: String,
+    /// Execution scope (`full`, `keyword`, or `semantic`).
+    #[serde(default)]
+    pub mode: JobMode,
     /// Provider ID used for embedding, if semantic indexing is requested.
     pub provider_id: Option<String>,
     /// Current pipeline stage.
@@ -602,6 +659,9 @@ pub struct JobProgressEvent {
     pub book_id: u32,
     /// Target book slug.
     pub book_slug: String,
+    /// Execution scope (`full`, `keyword`, or `semantic`).
+    #[serde(default)]
+    pub mode: JobMode,
     /// Active pipeline stage.
     pub stage: JobStage,
     /// Current job status.

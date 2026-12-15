@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::embed::EmbeddingClient;
 use crate::error::Result;
-use crate::types::{BookRecord, ExtractedChunk, IndexStatus, JobRecord, ProviderConfig};
+use crate::types::{BookRecord, ExtractedChunk, IndexStatus, JobMode, JobRecord, ProviderConfig};
 
 /// Lightweight metadata for a single ZIM directory entry observed during Stage 1 scan.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,8 +69,8 @@ pub trait JobStore: Send + Sync {
     /// Loads a job record by UUID.
     fn get_job(&self, job_id: Uuid) -> Result<Option<JobRecord>>;
 
-    /// Finds the most recent interrupted/paused/queued/running job for `book_id`, if any.
-    fn find_resumable_job(&self, book_id: u32) -> Result<Option<JobRecord>>;
+    /// Finds the most recent interrupted/paused/queued/running job for `book_id` and `mode`, if any.
+    fn find_resumable_job(&self, book_id: u32, mode: JobMode) -> Result<Option<JobRecord>>;
 
     /// Updates job stage, status, progress counters, spend, error counts, and checkpoint JSON.
     fn update_job(&self, job: &JobRecord) -> Result<()>;

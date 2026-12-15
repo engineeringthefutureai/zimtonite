@@ -279,6 +279,7 @@ mod tests {
             id: job_id,
             book_id: book.id,
             book_slug: book.slug.clone(),
+            mode: crate::types::JobMode::Full,
             provider_id: Some("local-gemma".to_string()),
             stage: JobStage::Scan,
             status: JobStatus::Running,

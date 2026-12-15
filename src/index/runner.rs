@@ -3,7 +3,8 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -17,8 +18,8 @@ use crate::embed::EmbeddingClient;
 use crate::error::{Result, ZimtoniteError};
 use crate::index::batch_pool::BatchEndpointPool;
 use crate::index::manifest::{
-    book_index_dir, book_staging_dir, promote_staging_item, verify_manifest, write_manifest_atomic,
-    TANTIVY_SUBDIR, VECTORS_FILENAME,
+    book_index_dir, book_staging_dir_for_mode, promote_staging_item, read_manifest,
+    verify_manifest, write_manifest_atomic, MANIFEST_FILENAME, TANTIVY_SUBDIR, VECTORS_FILENAME,
 };
 use crate::index::spool::{
     chunk_spool_path, delete_spool, read_aliases_spool, vector_spool_path, write_aliases_spool,
@@ -28,8 +29,9 @@ use crate::index::tantivy_store::{TantivyBookIndex, DEFAULT_TANTIVY_HEAP_BYTES};
 use crate::index::traits::{BookStore, ChunkSource, EmbedderFactory, JobStore, ProviderStore};
 use crate::index::vector_store::VectorBookIndex;
 use crate::types::{
-    BookRecord, IndexManifest, IndexStatus, JobProgressEvent, JobRecord, JobStage, JobStatus,
-    NormalizationKind, ProviderConfig, VectorQuantization, CURRENT_CHUNKER_VERSION,
+    BookRecord, ExtractedChunk, IndexManifest, IndexStatus, JobMode, JobProgressEvent, JobRecord,
+    JobStage, JobStatus, NormalizationKind, ProviderConfig, VectorQuantization,
+    CURRENT_CHUNKER_VERSION,
 };
 
 /// Control signal delivered to an active indexing job via watch channel.
@@ -108,9 +110,19 @@ impl CancellationToken {
     }
 }
 
+fn default_worker_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 8))
+        .unwrap_or(2)
+}
+
 /// Tunable configuration for [`JobRunner`].
 #[derive(Debug, Clone)]
 pub struct JobRunnerOptions {
+    /// Pipeline execution mode (`Full`, `KeywordOnly`, or `SemanticOnly`).
+    pub mode: JobMode,
+    /// Number of worker threads for parallel ZIM article chunk extraction.
+    pub worker_threads: usize,
     /// Number of articles between Tantivy commits and SQLite checkpoints in Stage 2.
     pub keyword_batch_articles: usize,
     /// Initial embedding batch size in Stage 3.
@@ -149,7 +161,9 @@ pub struct JobRunnerOptions {
 impl Default for JobRunnerOptions {
     fn default() -> Self {
         Self {
-            keyword_batch_articles: 500,
+            mode: JobMode::Full,
+            worker_threads: default_worker_threads(),
+            keyword_batch_articles: 2_500,
             initial_embed_batch_size: 32,
             min_embed_batch_size: 1,
             max_embed_batch_size: 128,
@@ -171,6 +185,9 @@ impl Default for JobRunnerOptions {
 /// JSON checkpoint persisted inside [`JobRecord::checkpoint`] for crash/restart recovery.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobCheckpoint {
+    /// Execution mode of this job.
+    #[serde(default)]
+    pub mode: JobMode,
     /// Active stage when checkpoint was written.
     pub stage: Option<JobStage>,
     /// Stage 2: next ZIM entry index to process.
@@ -184,10 +201,19 @@ pub struct JobCheckpoint {
     pub total_html_articles: u64,
     /// Stage 2: total chunks written to Tantivy and temporary spool.
     pub chunks_spooled: u64,
-    /// Stage 2: total tokens estimated across spooled chunks.
+    /// Stage 2: total chunks tokens seen during keyword extraction.
+    #[serde(default)]
+    pub tokens_processed_stage2: u64,
+    /// Stage 1: total tokens estimated across HTML articles.
     pub tokens_estimated: u64,
-    /// Stage 3: number of spooled chunks already embedded into `.vecs`.
+    /// Stage 3: number of spooled or streamed chunks already embedded into `.vecs`.
     pub chunks_embedded: u64,
+    /// Stage 3 (`SemanticOnly` streaming): next ZIM entry index to embed.
+    #[serde(default)]
+    pub embed_next_entry_idx: u32,
+    /// Stage 3 (`SemanticOnly` streaming): chunks already flushed inside `embed_next_entry_idx`.
+    #[serde(default)]
+    pub embed_entry_chunk_skip: u64,
     /// Stage 3: current adaptive batch size.
     pub current_batch_size: usize,
     /// Whether cloud cost estimation was confirmed.
@@ -300,9 +326,12 @@ impl JobRunner {
             .get_book(book_query)?
             .ok_or_else(|| ZimtoniteError::NotFound(format!("book '{book_query}' not found")))?;
 
-        let requested_provider_id = provider_override
-            .map(str::to_string)
-            .or_else(|| book.provider_id.clone());
+        let requested_provider_id = match self.options.mode {
+            JobMode::KeywordOnly => None,
+            JobMode::Full | JobMode::SemanticOnly => provider_override
+                .map(str::to_string)
+                .or_else(|| book.provider_id.clone()),
+        };
 
         let provider = match requested_provider_id.as_deref() {
             Some(pid) => {
@@ -311,7 +340,14 @@ impl JobRunner {
                 })?;
                 Some(p)
             }
-            None => None,
+            None => {
+                if self.options.mode == JobMode::SemanticOnly {
+                    return Err(ZimtoniteError::Validation(
+                        "semantic indexing mode requires an embedding provider".to_string(),
+                    ));
+                }
+                None
+            }
         };
 
         let (mut job, mut ckpt) =
@@ -353,19 +389,24 @@ impl JobRunner {
         book: &BookRecord,
         provider_id: Option<&str>,
     ) -> Result<(JobRecord, JobCheckpoint)> {
+        let mode = self.options.mode;
         if !self.options.reindex {
-            if let Some(existing) = self.jobs.find_resumable_job(book.id)? {
+            if let Some(existing) = self.jobs.find_resumable_job(book.id, mode)? {
                 let mut ckpt: JobCheckpoint = match existing.checkpoint.as_deref() {
                     Some(raw) if !raw.trim().is_empty() => serde_json::from_str(raw)?,
                     _ => JobCheckpoint::default(),
                 };
+                ckpt.mode = existing.mode;
                 if ckpt.current_batch_size == 0 {
                     ckpt.current_batch_size = self.options.initial_embed_batch_size;
                 }
                 let _ = self.jobs.append_job_log(
                     existing.id,
                     "info",
-                    &format!("resuming job from stage {}", existing.stage),
+                    &format!(
+                        "resuming {} job from stage {}",
+                        existing.mode, existing.stage
+                    ),
                 );
                 return Ok((existing, ckpt));
             }
@@ -373,6 +414,7 @@ impl JobRunner {
 
         let now = Utc::now();
         let ckpt = JobCheckpoint {
+            mode,
             stage: Some(JobStage::Scan),
             current_batch_size: self.options.initial_embed_batch_size,
             cost_confirmed: self.options.confirm_cost,
@@ -382,6 +424,7 @@ impl JobRunner {
             id: Uuid::new_v4(),
             book_id: book.id,
             book_slug: book.slug.clone(),
+            mode,
             provider_id: provider_id.map(str::to_string),
             stage: JobStage::Scan,
             status: JobStatus::Queued,
@@ -402,7 +445,7 @@ impl JobRunner {
         self.jobs.append_job_log(
             job.id,
             "info",
-            &format!("created indexing job for '{}'", book.slug),
+            &format!("created {} indexing job for '{}'", mode, book.slug),
         )?;
         Ok((job, ckpt))
     }
@@ -423,19 +466,17 @@ impl JobRunner {
 
             match job.stage {
                 JobStage::Scan => {
-                    if let Some(stopped) = self.stage_scan(provider, &source, job, ckpt, token)? {
+                    if let Some(stopped) =
+                        self.stage_scan(provider, &source, job, ckpt, token).await?
+                    {
                         return Ok(stopped);
                     }
                 }
                 JobStage::KeywordIndex => {
-                    if let Some(stopped) = self.stage_keyword_index(
-                        book,
-                        provider.is_some(),
-                        &source,
-                        job,
-                        ckpt,
-                        token,
-                    )? {
+                    if let Some(stopped) = self
+                        .stage_keyword_index(book, provider.is_some(), &source, job, ckpt, token)
+                        .await?
+                    {
                         return Ok(stopped);
                     }
                 }
@@ -443,7 +484,8 @@ impl JobRunner {
                     let prov = provider.ok_or_else(|| {
                         ZimtoniteError::Index("stage Embed requires a provider".to_string())
                     })?;
-                    if let Some(stopped) = self.stage_embed(prov, job, ckpt, token).await? {
+                    if let Some(stopped) = self.stage_embed(prov, &source, job, ckpt, token).await?
+                    {
                         return Ok(stopped);
                     }
                 }
@@ -451,7 +493,10 @@ impl JobRunner {
                     let prov = provider.ok_or_else(|| {
                         ZimtoniteError::Index("stage VectorIndex requires a provider".to_string())
                     })?;
-                    if let Some(stopped) = self.stage_vector_index(book, prov, job, ckpt, token)? {
+                    if let Some(stopped) = self
+                        .stage_vector_index(book, prov, job, ckpt, token)
+                        .await?
+                    {
                         return Ok(stopped);
                     }
                 }
@@ -463,7 +508,7 @@ impl JobRunner {
         }
     }
 
-    fn stage_scan(
+    async fn stage_scan(
         &self,
         provider: Option<&ProviderConfig>,
         source: &Arc<dyn ChunkSource>,
@@ -471,76 +516,160 @@ impl JobRunner {
         ckpt: &mut JobCheckpoint,
         token: &CancellationToken,
     ) -> Result<Option<JobRecord>> {
-        let entry_count = source.entry_count();
-        job.stage = JobStage::Scan;
-        job.items_done = 0;
-        job.items_total = u64::from(entry_count);
-        ckpt.stage = Some(JobStage::Scan);
-        self.save_checkpoint(job, ckpt, Some("scanning ZIM entries".into()))?;
+        let config = self.config.clone();
+        let jobs = Arc::clone(&self.jobs);
+        let progress_tx = self.progress_tx.clone();
+        let source = Arc::clone(source);
+        let token = token.clone();
+        let provider_cloned = provider.cloned();
+        let mut job_owned = job.clone();
+        let mut ckpt_owned = ckpt.clone();
 
-        let mut aliases: HashMap<u32, Vec<String>> = HashMap::new();
-        let mut html_articles = 0_u64;
-        let mut total_html_bytes = 0_u64;
-        let started = Instant::now();
-        let mut tracker = RateTracker::new(0.3);
+        let (out_job, out_ckpt, stopped) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let entry_count = source.entry_count();
+            job_owned.stage = JobStage::Scan;
+            job_owned.items_done = 0;
+            job_owned.items_total = u64::from(entry_count);
+            ckpt_owned.stage = Some(JobStage::Scan);
+            save_checkpoint_with(
+                &jobs,
+                &progress_tx,
+                &mut job_owned,
+                &ckpt_owned,
+                0.0,
+                None,
+                Some("scanning ZIM entries".into()),
+            )?;
 
-        for idx in 0..entry_count {
-            if idx % 1000 == 0 {
-                if let Some(stopped) = self.check_control(job, ckpt, token)? {
-                    return Ok(Some(stopped));
-                }
-            }
-            if let Some(meta) = source.entry_meta(idx)? {
-                if let Some(target_idx) = meta.redirect_target {
-                    if !meta.title.trim().is_empty() {
-                        aliases.entry(target_idx).or_default().push(meta.title);
+            let collect_aliases = job_owned.mode != JobMode::SemanticOnly;
+            let mut aliases: HashMap<u32, Vec<String>> = HashMap::new();
+            let mut html_articles = 0_u64;
+            let mut total_html_bytes = 0_u64;
+            let started = Instant::now();
+            let mut tracker = RateTracker::new(0.3);
+            let mut last_tick = Instant::now();
+
+            for idx in 0..entry_count {
+                if idx % 2000 == 0 {
+                    if let Some(stopped) = check_control_with(
+                        &jobs,
+                        &progress_tx,
+                        &config,
+                        &mut job_owned,
+                        &ckpt_owned,
+                        &token,
+                    )? {
+                        return Ok((job_owned, ckpt_owned, Some(stopped)));
                     }
-                } else if meta.is_html_article {
-                    html_articles += 1;
-                    total_html_bytes += meta.byte_len as u64;
+                    if idx > 0 && last_tick.elapsed() >= Duration::from_millis(500) {
+                        job_owned.items_done = u64::from(idx);
+                        let rate = tracker.record(u64::from(idx), started.elapsed());
+                        let eta = tracker.eta_seconds(job_owned.items_done, job_owned.items_total);
+                        emit_progress_with(&progress_tx, &job_owned, rate, eta, None);
+                        last_tick = Instant::now();
+                    }
+                }
+                if let Some(meta) = source.entry_meta(idx)? {
+                    if collect_aliases {
+                        if let Some(target_idx) = meta.redirect_target {
+                            if !meta.title.trim().is_empty() {
+                                aliases.entry(target_idx).or_default().push(meta.title);
+                            }
+                            continue;
+                        }
+                    }
+                    if meta.redirect_target.is_none() && meta.is_html_article {
+                        html_articles += 1;
+                        total_html_bytes += meta.byte_len as u64;
+                    }
                 }
             }
-        }
 
-        let rate = tracker.record(u64::from(entry_count), started.elapsed());
-        let estimated_tokens = (total_html_bytes / 4).max(html_articles * 50);
-        let estimated_cost = match provider {
-            Some(p) if p.is_cloud => {
-                (estimated_tokens as f64 / 1_000_000.0) * p.cost_per_million_tokens.unwrap_or(0.0)
+            let rate = tracker.record(u64::from(entry_count), started.elapsed());
+            let estimated_tokens = (total_html_bytes / 4).max(html_articles * 50);
+            let estimated_cost = match provider_cloned.as_ref() {
+                Some(p) if p.is_cloud && job_owned.mode != JobMode::KeywordOnly => {
+                    (estimated_tokens as f64 / 1_000_000.0)
+                        * p.cost_per_million_tokens.unwrap_or(0.0)
+                }
+                _ => 0.0,
+            };
+
+            if collect_aliases {
+                write_aliases_spool(&config.spool_dir, job_owned.id, &aliases)?;
             }
-            _ => 0.0,
-        };
 
-        write_aliases_spool(&self.config.spool_dir, job.id, &aliases)?;
+            ckpt_owned.total_html_articles = html_articles;
+            ckpt_owned.tokens_estimated = estimated_tokens;
+            job_owned.items_done = u64::from(entry_count);
+            job_owned.estimated_cost_usd = estimated_cost;
+            emit_progress_with(&progress_tx, &job_owned, rate, None, Some("scan completed".into()));
 
-        ckpt.total_html_articles = html_articles;
-        ckpt.tokens_estimated = estimated_tokens;
-        job.items_done = u64::from(entry_count);
-        job.estimated_cost_usd = estimated_cost;
-        self.emit_progress(job, rate, None, Some("scan completed".into()));
-
-        if let Some(p) = provider {
-            if p.is_cloud && !ckpt.cost_confirmed {
-                let reason = format!(
-                    "cloud embedding cost estimate ${estimated_cost:.4} (~{estimated_tokens} tokens) requires confirmation"
-                );
-                job.status = JobStatus::Paused;
-                job.last_error = Some(reason.clone());
-                self.save_checkpoint(job, ckpt, Some(reason.clone()))?;
-                self.jobs.append_job_log(job.id, "warn", &reason)?;
-                return Ok(Some(job.clone()));
+            if let Some(p) = provider_cloned.as_ref() {
+                if p.is_cloud && job_owned.mode != JobMode::KeywordOnly && !ckpt_owned.cost_confirmed
+                {
+                    let reason = format!(
+                        "cloud embedding cost estimate ${estimated_cost:.4} (~{estimated_tokens} tokens) requires confirmation"
+                    );
+                    job_owned.status = JobStatus::Paused;
+                    job_owned.last_error = Some(reason.clone());
+                    save_checkpoint_with(
+                        &jobs,
+                        &progress_tx,
+                        &mut job_owned,
+                        &ckpt_owned,
+                        0.0,
+                        None,
+                        Some(reason.clone()),
+                    )?;
+                    jobs.append_job_log(job_owned.id, "warn", &reason)?;
+                    return Ok((job_owned.clone(), ckpt_owned, Some(job_owned)));
+                }
             }
-        }
 
-        job.stage = JobStage::KeywordIndex;
-        job.items_done = 0;
-        job.items_total = u64::from(entry_count);
-        ckpt.stage = Some(JobStage::KeywordIndex);
-        self.save_checkpoint(job, ckpt, Some("starting keyword indexing".into()))?;
-        Ok(None)
+            match job_owned.mode {
+                JobMode::Full | JobMode::KeywordOnly => {
+                    job_owned.stage = JobStage::KeywordIndex;
+                    job_owned.items_done = 0;
+                    job_owned.items_total = u64::from(entry_count);
+                    ckpt_owned.stage = Some(JobStage::KeywordIndex);
+                    save_checkpoint_with(
+                        &jobs,
+                        &progress_tx,
+                        &mut job_owned,
+                        &ckpt_owned,
+                        0.0,
+                        None,
+                        Some("starting keyword indexing".into()),
+                    )?;
+                }
+                JobMode::SemanticOnly => {
+                    job_owned.stage = JobStage::Embed;
+                    job_owned.items_done = 0;
+                    job_owned.items_total = u64::from(entry_count);
+                    ckpt_owned.stage = Some(JobStage::Embed);
+                    save_checkpoint_with(
+                        &jobs,
+                        &progress_tx,
+                        &mut job_owned,
+                        &ckpt_owned,
+                        0.0,
+                        None,
+                        Some("starting semantic indexing directly from ZIM".into()),
+                    )?;
+                }
+            }
+            Ok((job_owned, ckpt_owned, None))
+        })
+        .await
+        .map_err(|err| ZimtoniteError::Internal(format!("scan task panicked: {err}")))??;
+
+        *job = out_job;
+        *ckpt = out_ckpt;
+        Ok(stopped)
     }
 
-    fn stage_keyword_index(
+    async fn stage_keyword_index(
         &self,
         book: &BookRecord,
         has_provider: bool,
@@ -549,131 +678,281 @@ impl JobRunner {
         ckpt: &mut JobCheckpoint,
         token: &CancellationToken,
     ) -> Result<Option<JobRecord>> {
-        let entry_count = source.entry_count();
-        let staging_dir = book_staging_dir(&self.config.indexes_dir, &book.slug);
-        let staging_tantivy = staging_dir.join(TANTIVY_SUBDIR);
+        let config = self.config.clone();
+        let books = Arc::clone(&self.books);
+        let jobs = Arc::clone(&self.jobs);
+        let progress_tx = self.progress_tx.clone();
+        let options = self.options.clone();
+        let source = Arc::clone(source);
+        let book_owned = book.clone();
+        let token = token.clone();
+        let mut job_owned = job.clone();
+        let mut ckpt_owned = ckpt.clone();
 
-        if ckpt.next_entry_idx == 0 && staging_tantivy.exists() {
-            std::fs::remove_dir_all(&staging_tantivy)?;
-        }
+        let (out_job, out_ckpt, stopped) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let entry_count = source.entry_count();
+            let staging_dir =
+                book_staging_dir_for_mode(&config.indexes_dir, &book_owned.slug, job_owned.mode);
+            let staging_tantivy = staging_dir.join(TANTIVY_SUBDIR);
 
-        let tantivy = TantivyBookIndex::create_or_open(&staging_tantivy)?;
-        let mut writer = tantivy.writer(DEFAULT_TANTIVY_HEAP_BYTES)?;
-
-        let spool_path = chunk_spool_path(&self.config.spool_dir, job.id);
-        let mut spool = SpoolWriter::open_for_resume(&spool_path, ckpt.chunks_spooled)?;
-        let aliases = read_aliases_spool(&self.config.spool_dir, job.id)?;
-
-        job.stage = JobStage::KeywordIndex;
-        job.items_total = u64::from(entry_count);
-        job.items_done = u64::from(ckpt.next_entry_idx);
-        ckpt.stage = Some(JobStage::KeywordIndex);
-
-        let batch_limit = self.options.keyword_batch_articles.max(1);
-        let mut batch_articles = 0_usize;
-        let mut batch_start = Instant::now();
-        let mut tracker = RateTracker::new(0.3);
-
-        let start_idx = ckpt.next_entry_idx;
-        for entry_idx in start_idx..entry_count {
-            if let Some(stopped) = self.check_control(job, ckpt, token)? {
-                writer.commit()?;
-                spool.flush()?;
-                return Ok(Some(stopped));
+            if ckpt_owned.next_entry_idx == 0 && staging_tantivy.exists() {
+                std::fs::remove_dir_all(&staging_tantivy)?;
             }
 
-            if let Some(meta) = source.entry_meta(entry_idx)? {
-                if meta.is_html_article && meta.redirect_target.is_none() {
-                    let chunks = source.extract_chunks(book.id, entry_idx)?;
-                    let entry_aliases = aliases.get(&entry_idx).map(Vec::as_slice).unwrap_or(&[]);
-                    if !chunks.is_empty() {
-                        ckpt.indexed_articles += 1;
+            let tantivy = TantivyBookIndex::create_or_open(&staging_tantivy)?;
+            let mut writer = tantivy.writer(DEFAULT_TANTIVY_HEAP_BYTES)?;
+
+            let write_spool = job_owned.mode == JobMode::Full;
+            let spool_path = chunk_spool_path(&config.spool_dir, job_owned.id);
+            let mut spool = if write_spool {
+                Some(SpoolWriter::open_for_resume(
+                    &spool_path,
+                    ckpt_owned.chunks_spooled,
+                )?)
+            } else {
+                None
+            };
+            let aliases = read_aliases_spool(&config.spool_dir, job_owned.id)?;
+
+            job_owned.stage = JobStage::KeywordIndex;
+            job_owned.items_total = u64::from(entry_count);
+            job_owned.items_done = u64::from(ckpt_owned.next_entry_idx);
+            ckpt_owned.stage = Some(JobStage::KeywordIndex);
+
+            let batch_limit = options.keyword_batch_articles.max(1);
+            let worker_threads = options.worker_threads.max(1);
+            let sub_batch_limit = (worker_threads * 16).clamp(32, 256);
+            let mut batch_articles = 0_usize;
+            let mut batch_start = Instant::now();
+            let mut last_progress = Instant::now();
+            let mut tracker = RateTracker::new(0.3);
+
+            let mut cursor = ckpt_owned.next_entry_idx;
+            while cursor < entry_count {
+                if let Some(stopped) = check_control_with(
+                    &jobs,
+                    &progress_tx,
+                    &config,
+                    &mut job_owned,
+                    &ckpt_owned,
+                    &token,
+                )? {
+                    writer.commit()?;
+                    if let Some(ref mut sp) = spool {
+                        sp.flush()?;
                     }
-                    for chunk in &chunks {
-                        writer.add_chunk(chunk, entry_aliases)?;
-                        spool.append(&SpoolChunkRecord::from(chunk))?;
-                        ckpt.chunks_spooled += 1;
+                    return Ok((job_owned, ckpt_owned, Some(stopped)));
+                }
+
+                let mut pending_entries = Vec::with_capacity(sub_batch_limit);
+                let mut entries_since_tick = 0_u32;
+                while cursor < entry_count && pending_entries.len() < sub_batch_limit {
+                    let entry_idx = cursor;
+                    cursor += 1;
+                    entries_since_tick += 1;
+                    if let Some(meta) = source.entry_meta(entry_idx)? {
+                        if meta.is_html_article && meta.redirect_target.is_none() {
+                            pending_entries.push(entry_idx);
+                        }
                     }
-                    ckpt.articles_processed += 1;
-                    batch_articles += 1;
+                    if entries_since_tick >= 20_000
+                        || (entries_since_tick >= 2_000
+                            && last_progress.elapsed() >= Duration::from_secs(2))
+                    {
+                        entries_since_tick = 0;
+                        job_owned.items_done = u64::from(cursor);
+                        emit_progress_with(&progress_tx, &job_owned, tracker.rate(), None, None);
+                        last_progress = Instant::now();
+                        if let Some(stopped) = check_control_with(
+                            &jobs,
+                            &progress_tx,
+                            &config,
+                            &mut job_owned,
+                            &ckpt_owned,
+                            &token,
+                        )? {
+                            writer.commit()?;
+                            if let Some(ref mut sp) = spool {
+                                sp.flush()?;
+                            }
+                            return Ok((job_owned, ckpt_owned, Some(stopped)));
+                        }
+                    }
+                }
+
+                if !pending_entries.is_empty() {
+                    let extracted = extract_chunk_batch_parallel(
+                        source.as_ref(),
+                        book_owned.id,
+                        &pending_entries,
+                        worker_threads,
+                    )?;
+                    for (&entry_idx, chunks) in pending_entries.iter().zip(extracted.iter()) {
+                        let entry_aliases =
+                            aliases.get(&entry_idx).map(Vec::as_slice).unwrap_or(&[]);
+                        if !chunks.is_empty() {
+                            ckpt_owned.indexed_articles += 1;
+                        }
+                        for chunk in chunks {
+                            writer.add_chunk(chunk, entry_aliases)?;
+                            if let Some(ref mut sp) = spool {
+                                sp.append(&SpoolChunkRecord::from(chunk))?;
+                            }
+                            let tok = u64::from(chunk.pointer.tokens.max(1));
+                            ckpt_owned.chunks_spooled += 1;
+                            ckpt_owned.tokens_processed_stage2 += tok;
+                            if job_owned.mode == JobMode::KeywordOnly {
+                                job_owned.tokens_processed = ckpt_owned.tokens_processed_stage2;
+                            }
+                        }
+                        ckpt_owned.articles_processed += 1;
+                        batch_articles += 1;
+                    }
+                }
+
+                ckpt_owned.next_entry_idx = cursor;
+
+                if batch_articles >= batch_limit {
+                    writer.commit()?;
+                    if let Some(ref mut sp) = spool {
+                        sp.flush()?;
+                    }
+                    let rate = tracker.record(batch_articles as u64, batch_start.elapsed());
+                    batch_articles = 0;
+                    batch_start = Instant::now();
+
+                    job_owned.items_done = u64::from(ckpt_owned.next_entry_idx);
+                    let eta = if ckpt_owned.total_html_articles > ckpt_owned.articles_processed {
+                        tracker.eta_seconds(
+                            ckpt_owned.articles_processed,
+                            ckpt_owned.total_html_articles,
+                        )
+                    } else {
+                        tracker.eta_seconds(job_owned.items_done, job_owned.items_total)
+                    };
+                    save_checkpoint_with(
+                        &jobs,
+                        &progress_tx,
+                        &mut job_owned,
+                        &ckpt_owned,
+                        rate,
+                        eta,
+                        None,
+                    )?;
+                    last_progress = Instant::now();
                 }
             }
 
-            ckpt.next_entry_idx = entry_idx + 1;
-
-            if batch_articles >= batch_limit {
-                writer.commit()?;
-                spool.flush()?;
-                let rate = tracker.record(batch_articles as u64, batch_start.elapsed());
-                batch_articles = 0;
-                batch_start = Instant::now();
-
-                job.items_done = u64::from(ckpt.next_entry_idx);
-                let eta = tracker.eta_seconds(job.items_done, job.items_total);
-                self.save_checkpoint_with_rate(job, ckpt, rate, eta, None)?;
+            writer.commit()?;
+            if let Some(ref mut sp) = spool {
+                sp.flush()?;
             }
-        }
+            drop(writer);
+            drop(tantivy);
 
-        writer.commit()?;
-        spool.flush()?;
-        drop(writer);
-        drop(tantivy);
+            // Activate keyword search immediately upon completion.
+            let active_dir = book_index_dir(&config.indexes_dir, &book_owned.slug);
+            promote_staging_item(&staging_dir, &active_dir, TANTIVY_SUBDIR)?;
+            ckpt_owned.keyword_activated = true;
 
-        // Activate keyword search immediately before Stage 3 embeddings begin.
-        let active_dir = book_index_dir(&self.config.indexes_dir, &book.slug);
-        promote_staging_item(&staging_dir, &active_dir, TANTIVY_SUBDIR)?;
-        ckpt.keyword_activated = true;
-        self.books.update_book_index_state(
-            book.id,
-            IndexStatus::Keyword,
-            Some(CURRENT_CHUNKER_VERSION),
-            None,
-        )?;
-        self.books
-            .update_book_article_count(book.id, ckpt.indexed_articles)?;
-        self.jobs.append_job_log(
-            job.id,
-            "info",
-            &format!(
-                "stage 2 complete: {} content articles, {} chunks spooled; keyword search live",
-                ckpt.indexed_articles, ckpt.chunks_spooled
-            ),
-        )?;
+            let vectors_ready = active_dir.join(VECTORS_FILENAME).exists()
+                && read_manifest(&active_dir)
+                    .map(|m| verify_manifest(&m, source.zim_uuid(), None).is_ok())
+                    .unwrap_or(false);
 
-        if has_provider {
-            job.stage = JobStage::Embed;
-            job.items_done = 0;
-            job.items_total = ckpt.chunks_spooled;
-            ckpt.stage = Some(JobStage::Embed);
-            self.save_checkpoint(job, ckpt, Some("keyword search activated".into()))?;
-        } else {
-            job.stage = JobStage::VerifyActivate;
-            job.items_done = 0;
-            job.items_total = 2;
-            ckpt.stage = Some(JobStage::VerifyActivate);
-            self.save_checkpoint(job, ckpt, Some("keyword indexing complete".into()))?;
-        }
-        Ok(None)
+            let current_provider_id = books
+                .get_book(&book_owned.slug)?
+                .and_then(|b| b.provider_id)
+                .or_else(|| book_owned.provider_id.clone());
+
+            let next_status = if vectors_ready && job_owned.mode == JobMode::KeywordOnly {
+                IndexStatus::Semantic
+            } else {
+                IndexStatus::Keyword
+            };
+            books.update_book_index_state(
+                book_owned.id,
+                next_status,
+                Some(CURRENT_CHUNKER_VERSION),
+                if next_status == IndexStatus::Semantic {
+                    current_provider_id.as_deref()
+                } else {
+                    None
+                },
+            )?;
+            books.update_book_article_count(book_owned.id, ckpt_owned.indexed_articles)?;
+            jobs.append_job_log(
+                job_owned.id,
+                "info",
+                &format!(
+                    "stage 2 complete: {} content articles, {} chunks indexed; keyword search live",
+                    ckpt_owned.indexed_articles, ckpt_owned.chunks_spooled
+                ),
+            )?;
+
+            if job_owned.mode == JobMode::Full && has_provider {
+                job_owned.stage = JobStage::Embed;
+                job_owned.items_done = 0;
+                job_owned.items_total = ckpt_owned.chunks_spooled;
+                ckpt_owned.stage = Some(JobStage::Embed);
+                save_checkpoint_with(
+                    &jobs,
+                    &progress_tx,
+                    &mut job_owned,
+                    &ckpt_owned,
+                    0.0,
+                    None,
+                    Some("keyword search activated".into()),
+                )?;
+            } else {
+                job_owned.stage = JobStage::VerifyActivate;
+                job_owned.items_done = 0;
+                job_owned.items_total = 2;
+                ckpt_owned.stage = Some(JobStage::VerifyActivate);
+                save_checkpoint_with(
+                    &jobs,
+                    &progress_tx,
+                    &mut job_owned,
+                    &ckpt_owned,
+                    0.0,
+                    None,
+                    Some("keyword indexing complete".into()),
+                )?;
+            }
+            Ok((job_owned, ckpt_owned, None))
+        })
+        .await
+        .map_err(|err| ZimtoniteError::Internal(format!("keyword index task panicked: {err}")))??;
+
+        *job = out_job;
+        *ckpt = out_ckpt;
+        Ok(stopped)
     }
 
     async fn stage_embed(
         &self,
         provider: &ProviderConfig,
+        source: &Arc<dyn ChunkSource>,
         job: &mut JobRecord,
         ckpt: &mut JobCheckpoint,
         token: &CancellationToken,
     ) -> Result<Option<JobRecord>> {
-        let chunk_path = chunk_spool_path(&self.config.spool_dir, job.id);
         let vec_path = vector_spool_path(&self.config.spool_dir, job.id);
-
-        let mut reader = SpoolReader::open(&chunk_path)?;
-        let skipped = reader.skip(ckpt.chunks_embedded)?;
-        if skipped != ckpt.chunks_embedded {
-            return Err(ZimtoniteError::Index(format!(
-                "spool truncated: checkpoint expected {} chunks, found {skipped}",
-                ckpt.chunks_embedded
-            )));
-        }
+        let direct_mode = job.mode == JobMode::SemanticOnly;
+        let mut reader = if direct_mode {
+            None
+        } else {
+            let chunk_path = chunk_spool_path(&self.config.spool_dir, job.id);
+            let mut r = SpoolReader::open(&chunk_path)?;
+            let skipped = r.skip(ckpt.chunks_embedded)?;
+            if skipped != ckpt.chunks_embedded {
+                return Err(ZimtoniteError::Index(format!(
+                    "spool truncated: checkpoint expected {} chunks, found {skipped}",
+                    ckpt.chunks_embedded
+                )));
+            }
+            Some(r)
+        };
 
         let mut vec_writer = VectorSpoolWriter::create_or_resume(
             &vec_path,
@@ -690,17 +969,23 @@ impl JobRunner {
         }
         let mut pool = BatchEndpointPool::new(endpoint_clients, self.options.batch_probe_interval)?;
 
+        let total_entries = source.entry_count();
         job.stage = JobStage::Embed;
-        job.items_total = ckpt.chunks_spooled;
-        job.items_done = ckpt.chunks_embedded;
+        if direct_mode {
+            job.items_total = u64::from(total_entries);
+            job.items_done = u64::from(ckpt.embed_next_entry_idx);
+        } else {
+            job.items_total = ckpt.chunks_spooled;
+            job.items_done = ckpt.chunks_embedded;
+        }
         ckpt.stage = Some(JobStage::Embed);
         let init_msg = if pool.endpoint_count() > 1 {
             format!(
-                "embedding spooled chunks across {} endpoints",
+                "embedding chunks across {} endpoints",
                 pool.endpoint_count()
             )
         } else {
-            format!("embedding spooled chunks via {}", batch_urls[0])
+            format!("embedding chunks via {}", batch_urls[0])
         };
         self.jobs.append_job_log(job.id, "info", &init_msg)?;
         self.save_checkpoint(job, ckpt, Some(init_msg))?;
@@ -713,17 +998,26 @@ impl JobRunner {
         let mut unavailable_rounds = 0_usize;
         let mut tracker = RateTracker::new(0.3);
 
+        struct QueuedChunk {
+            record: SpoolChunkRecord,
+            next_entry_idx: u32,
+            next_chunk_skip: u64,
+        }
         struct PendingBatch {
             seq: u64,
             records: Vec<SpoolChunkRecord>,
             texts: Vec<String>,
             tokens: u64,
+            next_entry_idx: u32,
+            next_chunk_skip: u64,
         }
         struct CompletedBatch {
             records: Vec<SpoolChunkRecord>,
             vectors: Vec<Vec<f32>>,
             tokens: u64,
             elapsed: Duration,
+            next_entry_idx: u32,
+            next_chunk_skip: u64,
         }
         struct InFlightResult {
             ep_idx: usize,
@@ -734,6 +1028,9 @@ impl JobRunner {
             elapsed: Duration,
         }
 
+        let mut stream_cursor = ckpt.embed_next_entry_idx;
+        let mut initial_skip = ckpt.embed_entry_chunk_skip;
+        let mut stream_buf: VecDeque<QueuedChunk> = VecDeque::new();
         let mut spool_eof = false;
         let mut next_seq_to_enqueue = 0_u64;
         let mut next_seq_to_commit = 0_u64;
@@ -779,23 +1076,127 @@ impl JobRunner {
             // far ahead into RAM.
             let target_buffer = pool.healthy_count().max(1);
             while !spool_eof && pending.len() < target_buffer {
-                let batch = reader.read_batch(batch_size)?;
-                if batch.is_empty() {
-                    spool_eof = true;
-                    break;
+                if let Some(ref mut sp_reader) = reader {
+                    let batch = sp_reader.read_batch(batch_size)?;
+                    if batch.is_empty() {
+                        spool_eof = true;
+                        break;
+                    }
+                    let texts: Vec<String> = batch.iter().map(format_chunk_for_embedding).collect();
+                    let tokens: u64 = batch
+                        .iter()
+                        .map(|r| u64::from(r.pointer.tokens.max(1)))
+                        .sum();
+                    pending.push_back(PendingBatch {
+                        seq: next_seq_to_enqueue,
+                        records: batch,
+                        texts,
+                        tokens,
+                        next_entry_idx: 0,
+                        next_chunk_skip: 0,
+                    });
+                    next_seq_to_enqueue += 1;
+                } else {
+                    while stream_buf.len() < batch_size && stream_cursor < total_entries {
+                        let src_clone = Arc::clone(source);
+                        let book_id = job.book_id;
+                        let start_cursor = stream_cursor;
+                        let skip_first = initial_skip;
+                        initial_skip = 0;
+                        let worker_threads = self.options.worker_threads.max(1);
+                        let (new_cursor, produced) = tokio::task::spawn_blocking(
+                            move || -> Result<(u32, Vec<QueuedChunk>)> {
+                                let mut c = start_cursor;
+                                let mut candidate_entries = Vec::with_capacity(64);
+                                while c < total_entries && candidate_entries.len() < 64 {
+                                    let idx = c;
+                                    c += 1;
+                                    if let Some(meta) = src_clone.entry_meta(idx)? {
+                                        if meta.is_html_article && meta.redirect_target.is_none() {
+                                            candidate_entries.push(idx);
+                                        }
+                                    }
+                                }
+                                let extracted = extract_chunk_batch_parallel(
+                                    src_clone.as_ref(),
+                                    book_id,
+                                    &candidate_entries,
+                                    worker_threads,
+                                )?;
+                                let mut out = Vec::new();
+                                for (art_i, (&entry_idx, chunks)) in
+                                    candidate_entries.iter().zip(extracted.iter()).enumerate()
+                                {
+                                    let total_in_art = chunks.len();
+                                    let skip_n = if art_i == 0 && entry_idx == start_cursor {
+                                        skip_first as usize
+                                    } else {
+                                        0
+                                    };
+                                    for (k, chunk) in chunks.iter().enumerate().skip(skip_n) {
+                                        let (next_entry_idx, next_chunk_skip) =
+                                            if k + 1 < total_in_art {
+                                                (entry_idx, (k + 1) as u64)
+                                            } else {
+                                                (entry_idx + 1, 0)
+                                            };
+                                        out.push(QueuedChunk {
+                                            record: SpoolChunkRecord::from(chunk),
+                                            next_entry_idx,
+                                            next_chunk_skip,
+                                        });
+                                    }
+                                }
+                                Ok((c, out))
+                            },
+                        )
+                        .await
+                        .map_err(|err| {
+                            ZimtoniteError::Internal(format!(
+                                "semantic stream task panicked: {err}"
+                            ))
+                        })??;
+                        stream_cursor = new_cursor;
+                        for q in produced {
+                            stream_buf.push_back(q);
+                        }
+                    }
+
+                    if stream_buf.is_empty() && stream_cursor >= total_entries {
+                        spool_eof = true;
+                        break;
+                    }
+
+                    let take_n = stream_buf.len().min(batch_size);
+                    if take_n == 0 {
+                        continue;
+                    }
+                    let mut records = Vec::with_capacity(take_n);
+                    let mut last_next_entry = stream_cursor;
+                    let mut last_next_skip = 0_u64;
+                    for _ in 0..take_n {
+                        if let Some(q) = stream_buf.pop_front() {
+                            last_next_entry = q.next_entry_idx;
+                            last_next_skip = q.next_chunk_skip;
+                            records.push(q.record);
+                        }
+                    }
+                    let texts: Vec<String> =
+                        records.iter().map(format_chunk_for_embedding).collect();
+                    let tokens: u64 = records
+                        .iter()
+                        .map(|r| u64::from(r.pointer.tokens.max(1)))
+                        .sum();
+                    pending.push_back(PendingBatch {
+                        seq: next_seq_to_enqueue,
+                        records,
+                        texts,
+                        tokens,
+                        next_entry_idx: last_next_entry,
+                        next_chunk_skip: last_next_skip,
+                    });
+                    next_seq_to_enqueue += 1;
                 }
-                let texts: Vec<String> = batch.iter().map(format_chunk_for_embedding).collect();
-                let tokens: u64 = batch
-                    .iter()
-                    .map(|r| u64::from(r.pointer.tokens.max(1)))
-                    .sum();
-                pending.push_back(PendingBatch {
-                    seq: next_seq_to_enqueue,
-                    records: batch,
-                    texts,
-                    tokens,
-                });
-                next_seq_to_enqueue += 1;
             }
 
             if pending.is_empty() && in_flight.is_empty() && completed.is_empty() {
@@ -924,6 +1325,8 @@ impl JobRunner {
                             vectors,
                             tokens: res.batch.tokens,
                             elapsed: res.elapsed,
+                            next_entry_idx: res.batch.next_entry_idx,
+                            next_chunk_skip: res.batch.next_chunk_skip,
                         },
                     );
 
@@ -936,7 +1339,13 @@ impl JobRunner {
                             vec_writer.append(rec.pointer.chunk_id, vec)?;
                         }
                         ckpt.chunks_embedded += done_batch.records.len() as u64;
-                        job.items_done = ckpt.chunks_embedded;
+                        if direct_mode {
+                            ckpt.embed_next_entry_idx = done_batch.next_entry_idx;
+                            ckpt.embed_entry_chunk_skip = done_batch.next_chunk_skip;
+                            job.items_done = u64::from(ckpt.embed_next_entry_idx);
+                        } else {
+                            job.items_done = ckpt.chunks_embedded;
+                        }
                         job.tokens_processed += done_batch.tokens;
                         if provider.is_cloud {
                             let delta_cost = (done_batch.tokens as f64 / 1_000_000.0)
@@ -1024,6 +1433,10 @@ impl JobRunner {
             &format!("stage 3 embed distribution: {}", ep_summary.join(", ")),
         );
 
+        if direct_mode {
+            ckpt.embed_next_entry_idx = total_entries;
+            ckpt.embed_entry_chunk_skip = 0;
+        }
         vec_writer.flush()?;
         job.stage = JobStage::VectorIndex;
         job.items_done = 0;
@@ -1033,7 +1446,7 @@ impl JobRunner {
         Ok(None)
     }
 
-    fn stage_vector_index(
+    async fn stage_vector_index(
         &self,
         book: &BookRecord,
         provider: &ProviderConfig,
@@ -1041,59 +1454,104 @@ impl JobRunner {
         ckpt: &mut JobCheckpoint,
         token: &CancellationToken,
     ) -> Result<Option<JobRecord>> {
-        let vec_path = vector_spool_path(&self.config.spool_dir, job.id);
-        let mut reader = VectorSpoolReader::open(&vec_path)?;
-        let total = reader.record_count();
+        let config = self.config.clone();
+        let jobs = Arc::clone(&self.jobs);
+        let progress_tx = self.progress_tx.clone();
+        let quantization = self.options.quantization;
+        let normalization = self.options.normalization;
+        let slug = book.slug.clone();
+        let dims = provider.dimensions as usize;
+        let token = token.clone();
+        let mut job_owned = job.clone();
+        let mut ckpt_owned = ckpt.clone();
 
-        job.stage = JobStage::VectorIndex;
-        job.items_done = 0;
-        job.items_total = total;
-        ckpt.stage = Some(JobStage::VectorIndex);
-        self.save_checkpoint(job, ckpt, Some("building usearch HNSW index".into()))?;
+        let (out_job, out_ckpt, stopped) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let vec_path = vector_spool_path(&config.spool_dir, job_owned.id);
+            let mut reader = VectorSpoolReader::open(&vec_path)?;
+            let total = reader.record_count();
 
-        let index = VectorBookIndex::new(
-            provider.dimensions as usize,
-            self.options.quantization,
-            self.options.normalization,
-        )?;
-        index.reserve(total as usize)?;
+            job_owned.stage = JobStage::VectorIndex;
+            job_owned.items_done = 0;
+            job_owned.items_total = total;
+            ckpt_owned.stage = Some(JobStage::VectorIndex);
+            save_checkpoint_with(
+                &jobs,
+                &progress_tx,
+                &mut job_owned,
+                &ckpt_owned,
+                0.0,
+                None,
+                Some("building usearch HNSW index".into()),
+            )?;
 
-        let mut added = 0_u64;
-        let mut batch_count = 0_u64;
-        let mut batch_start = Instant::now();
-        let mut tracker = RateTracker::new(0.3);
+            let index = VectorBookIndex::new(dims, quantization, normalization)?;
+            index.reserve(total as usize)?;
 
-        while let Some((chunk_id, vector)) = reader.read_next()? {
-            if added % 500 == 0 {
-                if let Some(stopped) = self.check_control(job, ckpt, token)? {
-                    return Ok(Some(stopped));
+            let mut added = 0_u64;
+            let mut batch_count = 0_u64;
+            let mut batch_start = Instant::now();
+            let mut tracker = RateTracker::new(0.3);
+
+            while let Some((chunk_id, vector)) = reader.read_next()? {
+                if added % 500 == 0 {
+                    if let Some(stopped) = check_control_with(
+                        &jobs,
+                        &progress_tx,
+                        &config,
+                        &mut job_owned,
+                        &ckpt_owned,
+                        &token,
+                    )? {
+                        return Ok((job_owned, ckpt_owned, Some(stopped)));
+                    }
+                }
+
+                index.add(chunk_id, &vector)?;
+                added += 1;
+                batch_count += 1;
+
+                if batch_count >= 500 {
+                    let rate = tracker.record(batch_count, batch_start.elapsed());
+                    batch_count = 0;
+                    batch_start = Instant::now();
+                    job_owned.items_done = added;
+                    let eta = tracker.eta_seconds(added, total);
+                    save_checkpoint_with(
+                        &jobs,
+                        &progress_tx,
+                        &mut job_owned,
+                        &ckpt_owned,
+                        rate,
+                        eta,
+                        None,
+                    )?;
                 }
             }
 
-            index.add(chunk_id, &vector)?;
-            added += 1;
-            batch_count += 1;
+            let staging_dir = book_staging_dir_for_mode(&config.indexes_dir, &slug, job_owned.mode);
+            index.save(&staging_dir.join(VECTORS_FILENAME))?;
 
-            if batch_count >= 500 {
-                let rate = tracker.record(batch_count, batch_start.elapsed());
-                batch_count = 0;
-                batch_start = Instant::now();
-                job.items_done = added;
-                let eta = tracker.eta_seconds(added, total);
-                self.save_checkpoint_with_rate(job, ckpt, rate, eta, None)?;
-            }
-        }
+            job_owned.stage = JobStage::VerifyActivate;
+            job_owned.items_done = 0;
+            job_owned.items_total = 3;
+            ckpt_owned.stage = Some(JobStage::VerifyActivate);
+            save_checkpoint_with(
+                &jobs,
+                &progress_tx,
+                &mut job_owned,
+                &ckpt_owned,
+                0.0,
+                None,
+                Some("verifying index and manifest".into()),
+            )?;
+            Ok((job_owned, ckpt_owned, None))
+        })
+        .await
+        .map_err(|err| ZimtoniteError::Internal(format!("vector index task panicked: {err}")))??;
 
-        let staging_dir = book_staging_dir(&self.config.indexes_dir, &book.slug);
-        index.save(&staging_dir.join(VECTORS_FILENAME))?;
-
-        job.items_done = added;
-        job.stage = JobStage::VerifyActivate;
-        job.items_done = 0;
-        job.items_total = 3;
-        ckpt.stage = Some(JobStage::VerifyActivate);
-        self.save_checkpoint(job, ckpt, Some("verifying index and manifest".into()))?;
-        Ok(None)
+        *job = out_job;
+        *ckpt = out_ckpt;
+        Ok(stopped)
     }
 
     fn stage_verify_activate(
@@ -1105,53 +1563,92 @@ impl JobRunner {
         ckpt: &mut JobCheckpoint,
     ) -> Result<()> {
         let active_dir = book_index_dir(&self.config.indexes_dir, &book.slug);
-        let staging_dir = book_staging_dir(&self.config.indexes_dir, &book.slug);
+        let staging_dir = book_staging_dir_for_mode(&self.config.indexes_dir, &book.slug, job.mode);
 
-        // Step 1: Verify Tantivy opens cleanly and reports document count.
-        let tantivy = TantivyBookIndex::open_readonly(&active_dir.join(TANTIVY_SUBDIR))?;
-        let doc_count = tantivy.doc_count()?;
-        let _sample_bm25 = tantivy.search_bm25("the", 1)?;
+        let mut verified_chunks = ckpt.chunks_spooled.max(ckpt.chunks_embedded);
+
+        // Step 1: Verify Tantivy when this job includes keyword indexing (or when active Tantivy exists).
+        let active_tantivy = active_dir.join(TANTIVY_SUBDIR);
+        if job.mode != JobMode::SemanticOnly || active_tantivy.exists() {
+            let tantivy = TantivyBookIndex::open_readonly(&active_tantivy)?;
+            let doc_count = tantivy.doc_count()?;
+            let _sample_bm25 = tantivy.search_bm25("the", 1)?;
+            verified_chunks = doc_count;
+        }
         job.items_done = 1;
 
-        if let Some(prov) = provider {
-            // Step 2: Verify usearch opens via mmap view and manifest passes validation.
-            let staged_vectors = staging_dir.join(VECTORS_FILENAME);
-            let vec_index = VectorBookIndex::view(&staged_vectors, self.options.normalization)?;
-            let probe = vec![0.0_f32; prov.dimensions as usize];
-            let _ = vec_index.search(&probe, 1)?;
-            drop(vec_index);
+        if job.mode != JobMode::KeywordOnly {
+            if let Some(prov) = provider {
+                // Step 2: Verify usearch opens via mmap view and manifest passes validation.
+                let staged_vectors = staging_dir.join(VECTORS_FILENAME);
+                let vec_index = VectorBookIndex::view(&staged_vectors, self.options.normalization)?;
+                let probe = vec![0.0_f32; prov.dimensions as usize];
+                let _ = vec_index.search(&probe, 1)?;
+                drop(vec_index);
 
-            let manifest = IndexManifest {
-                book_id: book.id,
-                book_slug: book.slug.clone(),
-                zim_uuid: source.zim_uuid().to_string(),
-                chunker_version: CURRENT_CHUNKER_VERSION,
-                adapter: prov.adapter,
-                model_id: prov.model.clone(),
-                dimensions: prov.dimensions,
-                quantization: self.options.quantization,
-                normalization: self.options.normalization,
-                query_prompt_format: prov.query_prefix.clone().unwrap_or_default(),
-                doc_prompt_format: prov.doc_prefix.clone().unwrap_or_default(),
-                chunk_count: doc_count,
-                not_found_threshold: self.options.not_found_threshold,
-                created_at: Utc::now(),
-            };
-            verify_manifest(&manifest, source.zim_uuid(), Some(prov))?;
-            write_manifest_atomic(&staging_dir, &manifest)?;
+                let manifest = IndexManifest {
+                    book_id: book.id,
+                    book_slug: book.slug.clone(),
+                    zim_uuid: source.zim_uuid().to_string(),
+                    chunker_version: CURRENT_CHUNKER_VERSION,
+                    adapter: prov.adapter,
+                    model_id: prov.model.clone(),
+                    dimensions: prov.dimensions,
+                    quantization: self.options.quantization,
+                    normalization: self.options.normalization,
+                    query_prompt_format: prov.query_prefix.clone().unwrap_or_default(),
+                    doc_prompt_format: prov.doc_prefix.clone().unwrap_or_default(),
+                    chunk_count: verified_chunks,
+                    not_found_threshold: self.options.not_found_threshold,
+                    created_at: Utc::now(),
+                };
+                verify_manifest(&manifest, source.zim_uuid(), Some(prov))?;
+                write_manifest_atomic(&staging_dir, &manifest)?;
 
-            promote_staging_item(&staging_dir, &active_dir, VECTORS_FILENAME)?;
-            promote_staging_item(&staging_dir, &active_dir, crate::index::MANIFEST_FILENAME)?;
-            self.books.update_book_index_state(
-                book.id,
-                IndexStatus::Semantic,
-                Some(CURRENT_CHUNKER_VERSION),
-                Some(&prov.id),
-            )?;
+                promote_staging_item(&staging_dir, &active_dir, VECTORS_FILENAME)?;
+                promote_staging_item(&staging_dir, &active_dir, MANIFEST_FILENAME)?;
+
+                if active_tantivy.exists() {
+                    self.books.update_book_index_state(
+                        book.id,
+                        IndexStatus::Semantic,
+                        Some(CURRENT_CHUNKER_VERSION),
+                        Some(&prov.id),
+                    )?;
+                } else {
+                    // Keyword index has not completed yet; keep current status until tantivy arrives.
+                    let existing_status = self
+                        .books
+                        .get_book(&book.slug)?
+                        .map(|b| b.index_status)
+                        .unwrap_or(IndexStatus::None);
+                    self.books.update_book_index_state(
+                        book.id,
+                        existing_status,
+                        Some(CURRENT_CHUNKER_VERSION),
+                        Some(&prov.id),
+                    )?;
+                }
+            }
+        } else if active_dir.join(VECTORS_FILENAME).exists()
+            && active_dir.join(MANIFEST_FILENAME).exists()
+        {
+            if let Ok(manifest) = read_manifest(&active_dir) {
+                if verify_manifest(&manifest, source.zim_uuid(), None).is_ok() {
+                    let existing_provider =
+                        self.books.get_book(&book.slug)?.and_then(|b| b.provider_id);
+                    self.books.update_book_index_state(
+                        book.id,
+                        IndexStatus::Semantic,
+                        Some(CURRENT_CHUNKER_VERSION),
+                        existing_provider.as_deref(),
+                    )?;
+                }
+            }
         }
         job.items_done = 2;
 
-        // Step 3: Remove staging directory and temporary spool files unconditionally.
+        // Step 3: Remove mode-specific staging directory and this job's spool files.
         if staging_dir.exists() {
             let _ = std::fs::remove_dir_all(&staging_dir);
         }
@@ -1160,11 +1657,21 @@ impl JobRunner {
         job.items_done = job.items_total.max(3);
         job.status = JobStatus::Completed;
         job.completed_at = Some(Utc::now());
-        self.save_checkpoint(job, ckpt, Some("index activated and spool cleaned".into()))?;
+        let done_msg = match job.mode {
+            JobMode::SemanticOnly if !active_tantivy.exists() => {
+                "vector index activated; awaiting keyword index"
+            }
+            JobMode::KeywordOnly => "keyword index verified and active",
+            _ => "index activated and spool cleaned",
+        };
+        self.save_checkpoint(job, ckpt, Some(done_msg.into()))?;
         self.jobs.append_job_log(
             job.id,
             "info",
-            &format!("job completed for '{}' ({doc_count} chunks)", book.slug),
+            &format!(
+                "{} job completed for '{}' ({verified_chunks} chunks)",
+                job.mode, book.slug
+            ),
         )?;
         Ok(())
     }
@@ -1175,31 +1682,14 @@ impl JobRunner {
         ckpt: &JobCheckpoint,
         token: &CancellationToken,
     ) -> Result<Option<JobRecord>> {
-        match token.signal() {
-            JobControlSignal::Run => Ok(None),
-            JobControlSignal::Pause => {
-                job.status = JobStatus::Paused;
-                let msg = "paused by user".to_string();
-                job.last_error = Some(msg.clone());
-                self.save_checkpoint(job, ckpt, Some(msg.clone()))?;
-                self.jobs.append_job_log(job.id, "info", &msg)?;
-                Ok(Some(job.clone()))
-            }
-            JobControlSignal::Cancel => {
-                job.status = JobStatus::Cancelled;
-                job.completed_at = Some(Utc::now());
-                let msg = "cancelled by user".to_string();
-                job.last_error = Some(msg.clone());
-                let staging_dir = book_staging_dir(&self.config.indexes_dir, &job.book_slug);
-                if staging_dir.exists() {
-                    let _ = std::fs::remove_dir_all(&staging_dir);
-                }
-                let _ = delete_spool(&self.config.spool_dir, job.id);
-                self.save_checkpoint(job, ckpt, Some(msg.clone()))?;
-                self.jobs.append_job_log(job.id, "info", &msg)?;
-                Ok(Some(job.clone()))
-            }
-        }
+        check_control_with(
+            &self.jobs,
+            &self.progress_tx,
+            &self.config,
+            job,
+            ckpt,
+            token,
+        )
     }
 
     fn save_checkpoint(
@@ -1219,11 +1709,15 @@ impl JobRunner {
         eta_seconds: Option<u64>,
         message: Option<String>,
     ) -> Result<()> {
-        job.checkpoint = Some(serde_json::to_string(ckpt)?);
-        job.updated_at = Utc::now();
-        self.jobs.update_job(job)?;
-        self.emit_progress(job, rate_per_sec, eta_seconds, message);
-        Ok(())
+        save_checkpoint_with(
+            &self.jobs,
+            &self.progress_tx,
+            job,
+            ckpt,
+            rate_per_sec,
+            eta_seconds,
+            message,
+        )
     }
 
     fn emit_progress(
@@ -1233,25 +1727,136 @@ impl JobRunner {
         eta_seconds: Option<u64>,
         message: Option<String>,
     ) {
-        let event = JobProgressEvent {
-            job_id: job.id,
-            book_id: job.book_id,
-            book_slug: job.book_slug.clone(),
-            stage: job.stage,
-            status: job.status,
-            items_done: job.items_done,
-            items_total: job.items_total,
-            rate_per_sec,
-            eta_seconds,
-            tokens_processed: job.tokens_processed,
-            spend_usd: job.spend_usd,
-            error_count: job.error_count,
-            retry_count: job.retry_count,
-            message,
-            timestamp: Utc::now(),
-        };
-        let _ = self.progress_tx.send(event);
+        emit_progress_with(&self.progress_tx, job, rate_per_sec, eta_seconds, message);
     }
+}
+
+fn check_control_with(
+    jobs: &Arc<dyn JobStore>,
+    progress_tx: &broadcast::Sender<JobProgressEvent>,
+    config: &Config,
+    job: &mut JobRecord,
+    ckpt: &JobCheckpoint,
+    token: &CancellationToken,
+) -> Result<Option<JobRecord>> {
+    match token.signal() {
+        JobControlSignal::Run => Ok(None),
+        JobControlSignal::Pause => {
+            job.status = JobStatus::Paused;
+            let msg = "paused by user".to_string();
+            job.last_error = Some(msg.clone());
+            save_checkpoint_with(jobs, progress_tx, job, ckpt, 0.0, None, Some(msg.clone()))?;
+            jobs.append_job_log(job.id, "info", &msg)?;
+            Ok(Some(job.clone()))
+        }
+        JobControlSignal::Cancel => {
+            job.status = JobStatus::Cancelled;
+            job.completed_at = Some(Utc::now());
+            let msg = "cancelled by user".to_string();
+            job.last_error = Some(msg.clone());
+            let staging_dir =
+                book_staging_dir_for_mode(&config.indexes_dir, &job.book_slug, job.mode);
+            if staging_dir.exists() {
+                let _ = std::fs::remove_dir_all(&staging_dir);
+            }
+            let _ = delete_spool(&config.spool_dir, job.id);
+            save_checkpoint_with(jobs, progress_tx, job, ckpt, 0.0, None, Some(msg.clone()))?;
+            jobs.append_job_log(job.id, "info", &msg)?;
+            Ok(Some(job.clone()))
+        }
+    }
+}
+
+fn save_checkpoint_with(
+    jobs: &Arc<dyn JobStore>,
+    progress_tx: &broadcast::Sender<JobProgressEvent>,
+    job: &mut JobRecord,
+    ckpt: &JobCheckpoint,
+    rate_per_sec: f64,
+    eta_seconds: Option<u64>,
+    message: Option<String>,
+) -> Result<()> {
+    job.checkpoint = Some(serde_json::to_string(ckpt)?);
+    job.updated_at = Utc::now();
+    jobs.update_job(job)?;
+    emit_progress_with(progress_tx, job, rate_per_sec, eta_seconds, message);
+    Ok(())
+}
+
+fn emit_progress_with(
+    progress_tx: &broadcast::Sender<JobProgressEvent>,
+    job: &JobRecord,
+    rate_per_sec: f64,
+    eta_seconds: Option<u64>,
+    message: Option<String>,
+) {
+    let event = JobProgressEvent {
+        job_id: job.id,
+        book_id: job.book_id,
+        book_slug: job.book_slug.clone(),
+        mode: job.mode,
+        stage: job.stage,
+        status: job.status,
+        items_done: job.items_done,
+        items_total: job.items_total,
+        rate_per_sec,
+        eta_seconds,
+        tokens_processed: job.tokens_processed,
+        spend_usd: job.spend_usd,
+        error_count: job.error_count,
+        retry_count: job.retry_count,
+        message,
+        timestamp: Utc::now(),
+    };
+    let _ = progress_tx.send(event);
+}
+
+fn extract_chunk_batch_parallel(
+    source: &dyn ChunkSource,
+    book_id: u32,
+    entries: &[u32],
+    worker_threads: usize,
+) -> Result<Vec<Vec<ExtractedChunk>>> {
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    if worker_threads <= 1 || entries.len() < 4 {
+        let mut out = Vec::with_capacity(entries.len());
+        for &entry_idx in entries {
+            out.push(source.extract_chunks(book_id, entry_idx)?);
+        }
+        return Ok(out);
+    }
+
+    let next_slot = AtomicUsize::new(0);
+    let worker_count = worker_threads.min(entries.len());
+    let slots: Vec<Mutex<Option<Result<Vec<ExtractedChunk>>>>> =
+        (0..entries.len()).map(|_| Mutex::new(None)).collect();
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| loop {
+                let slot = next_slot.fetch_add(1, Ordering::Relaxed);
+                if slot >= entries.len() {
+                    break;
+                }
+                let res = source.extract_chunks(book_id, entries[slot]);
+                if let Ok(mut guard) = slots[slot].lock() {
+                    *guard = Some(res);
+                }
+            });
+        }
+    });
+
+    let mut out = Vec::with_capacity(entries.len());
+    for slot in slots {
+        let res = slot
+            .into_inner()
+            .map_err(|_| ZimtoniteError::Internal("chunk worker mutex poisoned".to_string()))?
+            .ok_or_else(|| ZimtoniteError::Internal("missing chunk worker result".to_string()))?;
+        out.push(res?);
+    }
+    Ok(out)
 }
 
 fn format_chunk_for_embedding(rec: &SpoolChunkRecord) -> String {
@@ -1390,12 +1995,13 @@ mod tests {
             Ok(self.jobs.lock().expect("lock").get(&job_id).cloned())
         }
 
-        fn find_resumable_job(&self, book_id: u32) -> Result<Option<JobRecord>> {
+        fn find_resumable_job(&self, book_id: u32, mode: JobMode) -> Result<Option<JobRecord>> {
             let guard = self.jobs.lock().expect("lock");
             let mut candidates: Vec<_> = guard
                 .values()
                 .filter(|j| {
                     j.book_id == book_id
+                        && j.mode == mode
                         && matches!(
                             j.status,
                             JobStatus::Queued | JobStatus::Running | JobStatus::Paused
@@ -2136,5 +2742,130 @@ mod tests {
             .expect("cancels cleanly during wait");
         assert_eq!(job.status, JobStatus::Cancelled);
         assert!(!chunk_spool_path(&cfg.spool_dir, job.id).exists());
+    }
+
+    #[tokio::test]
+    async fn runs_keyword_only_and_semantic_only_in_parallel_and_activates_semantic() {
+        let dir = TempDir::new().expect("temp dir");
+        let cfg = Config::with_data_dir(dir.path()).expect("cfg");
+        let prov = test_provider(false);
+        let embedder = Arc::new(MockEmbedder {
+            cfg: prov.clone(),
+            fail_always: AtomicBool::new(false),
+            fail_once_at_call: None,
+            calls: AtomicUsize::new(0),
+            pause_after_calls: None,
+        });
+        let stores = MemStores::new(test_book(), Some(prov));
+        let source = test_source(8);
+
+        let kw_runner = JobRunner::new(
+            cfg.clone(),
+            stores.clone(),
+            stores.clone(),
+            stores.clone(),
+            Arc::new(MockFactory(embedder.clone())),
+            JobRunnerOptions {
+                mode: JobMode::KeywordOnly,
+                worker_threads: 4,
+                keyword_batch_articles: 3,
+                ..Default::default()
+            },
+        );
+        let sem_runner = JobRunner::new(
+            cfg.clone(),
+            stores.clone(),
+            stores.clone(),
+            stores.clone(),
+            Arc::new(MockFactory(embedder.clone())),
+            JobRunnerOptions {
+                mode: JobMode::SemanticOnly,
+                worker_threads: 2,
+                initial_embed_batch_size: 3,
+                max_embed_batch_size: 3,
+                ..Default::default()
+            },
+        );
+
+        let (_c1, t1) = JobControl::new();
+        let (_c2, t2) = JobControl::new();
+        let (kw_res, sem_res) = tokio::join!(
+            kw_runner.run("test_wiki", None, source.clone(), t1),
+            sem_runner.run("test_wiki", Some("prov-1"), source, t2),
+        );
+        let kw_job = kw_res.expect("keyword job completes");
+        let sem_job = sem_res.expect("semantic job completes");
+
+        assert_eq!(kw_job.status, JobStatus::Completed);
+        assert_eq!(kw_job.mode, JobMode::KeywordOnly);
+        assert_eq!(sem_job.status, JobStatus::Completed);
+        assert_eq!(sem_job.mode, JobMode::SemanticOnly);
+        assert!(sem_job.tokens_processed > 0);
+        assert!(!chunk_spool_path(&cfg.spool_dir, kw_job.id).exists());
+        assert!(!vector_spool_path(&cfg.spool_dir, sem_job.id).exists());
+
+        let active = book_index_dir(&cfg.indexes_dir, "test_wiki");
+        assert!(active.join(TANTIVY_SUBDIR).exists());
+        assert!(active.join(VECTORS_FILENAME).exists());
+        assert!(active.join(MANIFEST_FILENAME).exists());
+        assert_eq!(stores.get_book_by_id(1).index_status, IndexStatus::Semantic);
+    }
+
+    #[tokio::test]
+    async fn semantic_only_can_finish_before_keyword_only() {
+        let dir = TempDir::new().expect("temp dir");
+        let cfg = Config::with_data_dir(dir.path()).expect("cfg");
+        let prov = test_provider(false);
+        let embedder = Arc::new(MockEmbedder {
+            cfg: prov.clone(),
+            fail_always: AtomicBool::new(false),
+            fail_once_at_call: None,
+            calls: AtomicUsize::new(0),
+            pause_after_calls: None,
+        });
+        let stores = MemStores::new(test_book(), Some(prov));
+        let source = test_source(5);
+
+        let sem_runner = JobRunner::new(
+            cfg.clone(),
+            stores.clone(),
+            stores.clone(),
+            stores.clone(),
+            Arc::new(MockFactory(embedder.clone())),
+            JobRunnerOptions {
+                mode: JobMode::SemanticOnly,
+                ..Default::default()
+            },
+        );
+        let (_c1, t1) = JobControl::new();
+        let sem_job = sem_runner
+            .run("test_wiki", Some("prov-1"), source.clone(), t1)
+            .await
+            .expect("semantic job");
+        assert_eq!(sem_job.status, JobStatus::Completed);
+        assert_eq!(stores.get_book_by_id(1).index_status, IndexStatus::None);
+
+        let kw_runner = JobRunner::new(
+            cfg.clone(),
+            stores.clone(),
+            stores.clone(),
+            stores.clone(),
+            Arc::new(MockFactory(embedder)),
+            JobRunnerOptions {
+                mode: JobMode::KeywordOnly,
+                ..Default::default()
+            },
+        );
+        let (_c2, t2) = JobControl::new();
+        let kw_job = kw_runner
+            .run("test_wiki", None, source, t2)
+            .await
+            .expect("keyword job");
+        assert_eq!(kw_job.status, JobStatus::Completed);
+        assert_eq!(stores.get_book_by_id(1).index_status, IndexStatus::Semantic);
+        assert_eq!(
+            stores.get_book_by_id(1).provider_id.as_deref(),
+            Some("prov-1")
+        );
     }
 }

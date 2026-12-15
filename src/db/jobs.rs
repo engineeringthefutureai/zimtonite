@@ -9,11 +9,11 @@ use uuid::Uuid;
 use crate::db::models::{JobCheckpoint, JobLogEntry};
 use crate::db::{from_sql_u32, from_sql_u64, parse_ts, to_sql_i64, Database};
 use crate::error::{Result, ZimtoniteError};
-use crate::types::{JobRecord, JobStage, JobStatus};
+use crate::types::{JobMode, JobRecord, JobStage, JobStatus};
 
 const JOB_SELECT_COLS: &str = "id, book_id, book_slug, provider_id, stage, status, \
     items_done, items_total, tokens_processed, estimated_cost_usd, spend_usd, \
-    error_count, retry_count, last_error, checkpoint, created_at, updated_at, completed_at";
+    error_count, retry_count, last_error, checkpoint, created_at, updated_at, completed_at, mode";
 
 const CHECKPOINT_SELECT_COLS: &str = "job_id, stage, done, total, processed_articles, \
     processed_chunks, tokens_sent, spend_usd, errors, retries, status, error_message, \
@@ -37,8 +37,8 @@ impl Database {
                     id, book_id, book_slug, provider_id, stage, status,
                     items_done, items_total, tokens_processed, estimated_cost_usd, spend_usd,
                     error_count, retry_count, last_error, checkpoint,
-                    created_at, updated_at, completed_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                    created_at, updated_at, completed_at, mode
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
                 params![
                     job.id.to_string(),
                     i64::from(job.book_id),
@@ -58,6 +58,7 @@ impl Database {
                     created_at,
                     updated_at,
                     completed_at,
+                    job.mode.as_str(),
                 ],
             )?;
             Ok(())
@@ -170,8 +171,9 @@ impl Database {
                     last_error = ?11,
                     checkpoint = ?12,
                     updated_at = ?13,
-                    completed_at = ?14
-                WHERE id = ?15",
+                    completed_at = ?14,
+                    mode = ?15
+                WHERE id = ?16",
                 params![
                     job.provider_id,
                     job.stage.as_str(),
@@ -187,6 +189,7 @@ impl Database {
                     job.checkpoint,
                     updated_at,
                     completed_at,
+                    job.mode.as_str(),
                     job.id.to_string(),
                 ],
             )
@@ -414,6 +417,7 @@ fn row_to_job(row: &Row<'_>) -> rusqlite::Result<Result<JobRecord>> {
     let created_at_raw: String = row.get(15)?;
     let updated_at_raw: String = row.get(16)?;
     let completed_at_raw: Option<String> = row.get(17)?;
+    let mode_raw: String = row.get(18)?;
 
     Ok((|| {
         let id = Uuid::parse_str(&id_raw).map_err(|err| {
@@ -425,6 +429,7 @@ fn row_to_job(row: &Row<'_>) -> rusqlite::Result<Result<JobRecord>> {
             id,
             book_id: from_sql_u32(book_id_raw)?,
             book_slug,
+            mode: JobMode::from_str(&mode_raw)?,
             provider_id,
             stage: JobStage::from_str(&stage_raw)?,
             status: JobStatus::from_str(&status_raw)?,

@@ -127,6 +127,10 @@ const MIGRATION_V2_SQL: &str = r#"
 ALTER TABLE providers ADD COLUMN batch_urls TEXT NOT NULL DEFAULT '[]';
 "#;
 
+const MIGRATION_V3_SQL: &str = r#"
+ALTER TABLE jobs ADD COLUMN mode TEXT NOT NULL DEFAULT 'full';
+"#;
+
 /// Applies all pending SQLite schema migrations idempotently.
 pub(crate) fn run_migrations(conn: &mut Connection) -> Result<()> {
     conn.execute_batch(
@@ -158,6 +162,16 @@ pub(crate) fn run_migrations(conn: &mut Connection) -> Result<()> {
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
             rusqlite::params![2_i64, Utc::now().to_rfc3339()],
+        )?;
+        tx.commit()?;
+    }
+
+    if current_version < 3 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(MIGRATION_V3_SQL)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            rusqlite::params![3_i64, Utc::now().to_rfc3339()],
         )?;
         tx.commit()?;
     }

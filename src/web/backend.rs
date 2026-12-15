@@ -15,8 +15,8 @@ use crate::embed::ProviderTestResult;
 use crate::error::{Result, ZimtoniteError};
 use crate::mcp::{McpBackend, McpReadResult};
 use crate::types::{
-    BookRecord, ExtractedChunk, JobProgressEvent, JobRecord, ProviderConfig, SearchHit, SearchMode,
-    SearchQuery, SearchResponse,
+    BookRecord, ExtractedChunk, JobMode, JobProgressEvent, JobRecord, ProviderConfig, SearchHit,
+    SearchMode, SearchQuery, SearchResponse,
 };
 use crate::zim::ZimEntry;
 
@@ -278,6 +278,18 @@ pub trait AdminBackend: Send + Sync {
         provider_id: Option<&str>,
         reindex: bool,
     ) -> Result<JobRecord>;
+
+    /// Queues or starts an indexing job with an explicit [`JobMode`].
+    async fn start_index_job_with_mode(
+        &self,
+        slug: &str,
+        provider_id: Option<&str>,
+        mode: JobMode,
+        reindex: bool,
+    ) -> Result<JobRecord> {
+        let _ = mode;
+        self.start_index_job(slug, provider_id, reindex).await
+    }
 
     /// Deletes a book, its indexes, and its job history, returning reclaimed bytes.
     async fn delete_book(&self, slug: &str) -> Result<DeleteBookReport>;
