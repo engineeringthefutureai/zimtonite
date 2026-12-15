@@ -92,17 +92,33 @@ fn cli_stage_label(mode: JobMode, stage: JobStage) -> &'static str {
 /// Formats a single [`JobProgressEvent`] into a concise human-readable `stderr` line.
 pub fn format_cli_progress_line(ev: &JobProgressEvent) -> String {
     let mut line = String::with_capacity(160);
+    // Stage 2 rate and ETA are per HTML article, so its progress is shown in
+    // articles too; raw ZIM entries (redirects, media) follow as context.
+    let by_articles = ev.stage == JobStage::KeywordIndex && ev.total_html_articles > 0;
+    let (done, total, unit) = if by_articles {
+        (ev.articles_processed, ev.total_html_articles, " articles")
+    } else {
+        (ev.items_done, ev.items_total, "")
+    };
     let _ = write!(
         line,
         "[stage {}/5 {}] {} {}",
         ev.stage.stage_number(),
         cli_stage_label(ev.mode, ev.stage),
         ev.book_slug,
-        format_cli_count(ev.items_done)
+        format_cli_count(done)
     );
-    if ev.items_total > 0 {
-        let pct = (ev.items_done.min(ev.items_total) as f64 / ev.items_total as f64) * 100.0;
-        let _ = write!(line, "/{} ({pct:.1}%)", format_cli_count(ev.items_total));
+    if total > 0 {
+        let pct = (done.min(total) as f64 / total as f64) * 100.0;
+        let _ = write!(line, "/{}{unit} ({pct:.1}%)", format_cli_count(total));
+    }
+    if by_articles && ev.items_total > 0 {
+        let _ = write!(
+            line,
+            " | entries={}/{}",
+            format_cli_count(ev.items_done),
+            format_cli_count(ev.items_total)
+        );
     }
     if ev.rate_per_sec > 0.0 {
         let unit = if ev.rate_unit.trim().is_empty() {
@@ -311,7 +327,7 @@ mod tests {
         let line = format_cli_progress_line(&ev);
         assert_eq!(
             line,
-            "[stage 2/5 keyword_index] wikipedia_en_all 173,240/10,000,000 (1.7%) | 1245.5 articles/s | chunks=512,000 | tokens=42,000,000 | elapsed=2m 19s | eta=2h 11m"
+            "[stage 2/5 keyword_index] wikipedia_en_all 173,240/10,000,000 articles (1.7%) | entries=173,240/10,000,000 | 1245.5 articles/s | chunks=512,000 | tokens=42,000,000 | elapsed=2m 19s | eta=2h 11m"
         );
         assert_eq!(format_cli_count(0), "0");
         assert_eq!(format_cli_duration(45), "45s");
@@ -339,6 +355,20 @@ mod tests {
             message: None,
             ..paused
         };
-        assert!(format_cli_progress_line(&spool).starts_with("[stage 2/5 spool]"));
+        let spool = JobProgressEvent {
+            items_done: 17_000_000,
+            items_total: 30_000_000,
+            articles_processed: 5_000_000,
+            total_html_articles: 7_000_000,
+            ..spool
+        };
+        let spool_line = format_cli_progress_line(&spool);
+        assert!(
+            spool_line.starts_with(
+                "[stage 2/5 spool] wikipedia_en_all 5,000,000/7,000,000 articles (71.4%) | \
+                 entries=17,000,000/30,000,000"
+            ),
+            "{spool_line}"
+        );
     }
 }
