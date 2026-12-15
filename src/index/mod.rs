@@ -53,7 +53,7 @@ use tokio::sync::broadcast;
 use crate::app::{AppRuntime, BatchProviderOverrides};
 use crate::config::{Config, ExportArgs, ImportArgs, IndexArgs};
 use crate::error::Result;
-use crate::types::{JobProgressEvent, JobRecord, JobStage, JobStatus};
+use crate::types::{JobMode, JobProgressEvent, JobRecord, JobStage, JobStatus};
 
 /// Formats an integer with ASCII comma thousands separators for CLI output.
 pub fn format_cli_count(value: u64) -> String {
@@ -80,6 +80,15 @@ pub fn format_cli_duration(seconds: u64) -> String {
     }
 }
 
+/// CLI label for a stage. A Semantic-mode job only reaches Stage 2 to write
+/// the chunk spool for `--external-embed`, so it is not shown as keyword work.
+fn cli_stage_label(mode: JobMode, stage: JobStage) -> &'static str {
+    match (mode, stage) {
+        (JobMode::SemanticOnly, JobStage::KeywordIndex) => "spool",
+        _ => stage.as_str(),
+    }
+}
+
 /// Formats a single [`JobProgressEvent`] into a concise human-readable `stderr` line.
 pub fn format_cli_progress_line(ev: &JobProgressEvent) -> String {
     let mut line = String::with_capacity(160);
@@ -87,7 +96,7 @@ pub fn format_cli_progress_line(ev: &JobProgressEvent) -> String {
         line,
         "[stage {}/5 {}] {} {}",
         ev.stage.stage_number(),
-        ev.stage.as_str(),
+        cli_stage_label(ev.mode, ev.stage),
         ev.book_slug,
         format_cli_count(ev.items_done)
     );
@@ -322,5 +331,14 @@ mod tests {
         assert!(paused_line.contains("errors=2"));
         assert!(paused_line.contains("status=paused"));
         assert!(paused_line.contains("waiting for batch worker"));
+
+        let spool = JobProgressEvent {
+            mode: JobMode::SemanticOnly,
+            stage: JobStage::KeywordIndex,
+            status: JobStatus::Running,
+            message: None,
+            ..paused
+        };
+        assert!(format_cli_progress_line(&spool).starts_with("[stage 2/5 spool]"));
     }
 }
