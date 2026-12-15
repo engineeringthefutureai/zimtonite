@@ -264,6 +264,19 @@ def embed_prompts(backend, prompts: list[str], dims: int, doc_prefix: str):
     return vectors, sum(lengths), len(split_idx)
 
 
+def library_versions() -> dict:
+    """Versions of the embedding stack, reported in status.json for diagnostics."""
+    from importlib import metadata
+
+    out = {"python": sys.version.split()[0]}
+    for pkg in ("torch", "transformers", "sentence-transformers", "numpy"):
+        try:
+            out[pkg] = metadata.version(pkg)
+        except metadata.PackageNotFoundError:
+            out[pkg] = None
+    return out
+
+
 def cosine(a, b) -> float:
     a = [float(x) for x in a]
     b = [float(x) for x in b]
@@ -340,14 +353,15 @@ def main(argv: list[str] | None = None) -> int:
                 os.environ["HF_TOKEN"] = fh.read().strip()
             os.remove(token_file)
 
-        status.update(state="loading_model")
+        status.update(state="loading_model", versions=library_versions())
         if args.fake:
             backend = FakeBackend(args.fake_full_dims)
         else:
             if not args.model:
                 raise SystemExit("--model is required unless --fake is set")
             backend = SentenceTransformersBackend(args.model, args.batch_size, args.max_seq_len)
-        status.update(state="parity", backend=backend.name, device=backend.device, max_len=backend.max_len)
+        status.update(state="parity", backend=backend.name, device=backend.device,
+                      max_len=backend.max_len, versions=library_versions())
 
         samples = manifest.get("reference_samples") or []
         if args.fake:

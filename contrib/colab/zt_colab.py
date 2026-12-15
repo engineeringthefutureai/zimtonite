@@ -526,6 +526,9 @@ def cmd_run(args) -> int:
                     f"downloaded in {time.time() - t0:.0f}s [{len(done)}/{len(shards)}]")
 
             state_name = st.get("state")
+            if st.get("versions") and not state.get("versions"):
+                state["versions"] = st["versions"]
+                log(f"worker libraries: {st['versions']}")
             if st.get("parity") and not state.get("parity"):
                 state["parity"] = st["parity"]
                 write_state(export_dir, state)
@@ -629,7 +632,9 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--progress-secs", type=float, default=30.0, help="seconds between progress lines")
     run.add_argument("--assume-tps", type=int, default=80_000, help="tokens/s for estimates")
     run.add_argument("--assume-rate", type=float, default=10.0, help="units/hour when unknown")
-    run.add_argument("--pip", nargs="+", default=["sentence-transformers>=5", "zstandard"])
+    run.add_argument("--pip", nargs="+", default=["sentence-transformers>=6.1", "zstandard"],
+                     help="packages installed on the VM (Colab preinstalls an older "
+                          "sentence-transformers; embeddinggemma-2 needs >= 6.1)")
     run.add_argument("--skip-install", action="store_true")
     run.add_argument("--session", help="session name (default zt-<random>)")
     run.add_argument("--keep", action="store_true", help="do not stop the VM at the end")
