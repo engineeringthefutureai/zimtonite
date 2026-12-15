@@ -8,6 +8,7 @@ use clap::{Args, Parser, Subcommand};
 use serde::Deserialize;
 
 use crate::error::{Result, ZimtoniteError};
+use crate::index::BundleParts;
 use crate::types::{JobMode, SearchMode};
 
 /// Default HTTP bind address for `zimtonite serve`.
@@ -45,6 +46,10 @@ pub enum Command {
     Eval(EvalArgs),
     /// Run the MCP server over stdio for desktop MCP clients.
     Mcp,
+    /// Export a book's index artifacts into a portable `.tar.zst` bundle.
+    Export(ExportArgs),
+    /// Import a portable `.tar.zst` index bundle into this instance.
+    Import(ImportArgs),
 }
 
 /// Arguments for `zimtonite serve`.
@@ -130,6 +135,32 @@ pub struct EvalArgs {
     /// Optional path to write the JSON evaluation report.
     #[arg(long, value_name = "PATH")]
     pub output: Option<PathBuf>,
+}
+
+/// Arguments for `zimtonite export <book>`.
+#[derive(Debug, Clone, Args)]
+pub struct ExportArgs {
+    /// Target book slug or ZIM filename inside `zims_dir`.
+    pub book: String,
+
+    /// Destination `.tar.zst` bundle path.
+    #[arg(long, short = 'o', value_name = "PATH")]
+    pub output: PathBuf,
+
+    /// Subset of index artifacts to export (`all`, `keyword`, or `semantic`).
+    #[arg(long, default_value = "all", value_name = "PARTS")]
+    pub parts: BundleParts,
+}
+
+/// Arguments for `zimtonite import <bundle>`.
+#[derive(Debug, Clone, Args)]
+pub struct ImportArgs {
+    /// Source `.tar.zst` bundle file path.
+    pub bundle: PathBuf,
+
+    /// Optional target book slug or filename (auto-matched by ZIM UUID when omitted).
+    #[arg(long, value_name = "BOOK")]
+    pub book: Option<String>,
 }
 
 /// Optional TOML configuration file structure.
@@ -226,7 +257,11 @@ impl Config {
                 args.admin_password_hash.clone(),
                 args.admin_password.clone(),
             ),
-            Command::Index(_) | Command::Eval(_) | Command::Mcp => (
+            Command::Index(_)
+            | Command::Eval(_)
+            | Command::Mcp
+            | Command::Export(_)
+            | Command::Import(_) => (
                 env_socket_addr("ZIMTONITE_BIND_ADDR")?,
                 non_empty_env("ZIMTONITE_ADMIN_PASSWORD_HASH"),
                 non_empty_env("ZIMTONITE_ADMIN_PASSWORD"),
@@ -431,6 +466,38 @@ admin_password_hash = "$argon2id$v=19$m=19456,t=2,p=1$abc$xyz"
                 assert_eq!(args.batch_probe_secs, Some(120));
             }
             other => panic!("expected index subcommand, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_export_and_import_subcommands() {
+        let exp = Cli::try_parse_from([
+            "zimtonite",
+            "export",
+            "wiki_en",
+            "--output",
+            "/tmp/wiki.tar.zst",
+            "--parts",
+            "keyword",
+        ])
+        .expect("export parses");
+        match exp.command {
+            Command::Export(args) => {
+                assert_eq!(args.book, "wiki_en");
+                assert_eq!(args.output, PathBuf::from("/tmp/wiki.tar.zst"));
+                assert_eq!(args.parts, BundleParts::Keyword);
+            }
+            other => panic!("expected export, got {other:?}"),
+        }
+
+        let imp = Cli::try_parse_from(["zimtonite", "import", "/tmp/wiki.tar.zst"])
+            .expect("import parses");
+        match imp.command {
+            Command::Import(args) => {
+                assert_eq!(args.bundle, PathBuf::from("/tmp/wiki.tar.zst"));
+                assert!(args.book.is_none());
+            }
+            other => panic!("expected import, got {other:?}"),
         }
     }
 }

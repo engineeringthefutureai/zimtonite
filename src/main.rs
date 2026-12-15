@@ -36,6 +36,22 @@ async fn run() -> Result<()> {
             Ok(())
         }
         Command::Mcp => mcp::serve_stdio(config).await,
+        Command::Export(args) => {
+            let meta = index::run_export_bundle(&config, &args).await?;
+            println!("{}", serde_json::to_string_pretty(&meta)?);
+            Ok(())
+        }
+        Command::Import(args) => {
+            let report = index::run_import_bundle(&config, &args).await?;
+            tracing::info!(
+                book = %report.book_slug,
+                status = %report.resulting_status,
+                tantivy = report.imported_tantivy,
+                vectors = report.imported_vectors,
+                "imported index bundle"
+            );
+            Ok(())
+        }
     }
 }
 

@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::embed::{CostBreakdown, ProviderTestResult};
 use crate::error::{Result, ZimtoniteError};
-use crate::index::JobCheckpoint;
+use crate::index::{BundleParts, ImportBundleReport, JobCheckpoint};
 use crate::mcp::{McpBackend, McpReadResult};
 use crate::types::{
     BookRecord, ExtractedChunk, JobMode, JobProgressEvent, JobRecord, ProviderConfig, SearchHit,
@@ -377,6 +377,28 @@ pub trait AdminBackend: Send + Sync {
 
     /// Rescans `zims_dir` for new or updated `.zim` files.
     async fn rescan_zims(&self) -> Result<RescanReport>;
+
+    /// Streams a portable `.tar.zst` index bundle for `slug` over an mpsc byte channel.
+    async fn export_index_bundle_stream(
+        &self,
+        _slug: &str,
+        _parts: BundleParts,
+    ) -> Result<tokio::sync::mpsc::Receiver<std::result::Result<Bytes, std::io::Error>>> {
+        Err(ZimtoniteError::Validation(
+            "bundle export is not supported by this backend".to_string(),
+        ))
+    }
+
+    /// Validates and imports a `.tar.zst` index bundle file for `slug`.
+    async fn import_index_bundle_path(
+        &self,
+        _slug: &str,
+        _bundle_path: &std::path::Path,
+    ) -> Result<ImportBundleReport> {
+        Err(ZimtoniteError::Validation(
+            "bundle import is not supported by this backend".to_string(),
+        ))
+    }
 
     /// Saves an uploaded `.zim` file into `zims_dir` and registers it in the catalog.
     async fn save_uploaded_zim(&self, filename: &str, data: Bytes) -> Result<BookRecord>;

@@ -29,13 +29,15 @@ use crate::embed::{
 use crate::error::{Result, ZimtoniteError};
 use crate::eval::EvalBackend;
 use crate::index::manifest::{
-    book_index_dir, book_staging_dir, read_manifest, TANTIVY_SUBDIR, VECTORS_FILENAME,
+    book_index_dir, book_staging_dir, read_manifest, verify_manifest, MANIFEST_FILENAME,
+    TANTIVY_SUBDIR, VECTORS_FILENAME,
 };
 use crate::index::spool::{chunk_spool_path, vector_spool_path};
 use crate::index::{
-    scan_zims_dir, BookStore, ChunkSource, EmbedderFactory, JobCheckpoint, JobControl, JobRunner,
-    JobRunnerOptions, JobStore, ProviderStore, SourceArticleMeta, TantivyBookIndex,
-    VectorBookIndex, ZimDirWatcher, ZimWatchEvent,
+    export_book_bundle, import_book_bundle, peek_bundle_metadata, scan_zims_dir, BookStore,
+    BundleMetadata, BundleParts, ChunkSource, EmbedderFactory, ImportBundleReport, JobCheckpoint,
+    JobControl, JobRunner, JobRunnerOptions, JobStore, ProviderStore, SourceArticleMeta,
+    TantivyBookIndex, VectorBookIndex, ZimDirWatcher, ZimWatchEvent,
 };
 use crate::mcp::{McpBackend, McpReadResult};
 use crate::search::{
@@ -45,7 +47,7 @@ use crate::search::{
 use crate::types::{
     BookRecord, ChunkKind, ChunkPointer, ExtractedChunk, IndexStatus, JobMode, JobProgressEvent,
     JobRecord, JobStage, JobStatus, ProviderAdapter, ProviderConfig, SearchHit, SearchMode,
-    SearchQuery, SearchResponse,
+    SearchQuery, SearchResponse, CURRENT_CHUNKER_VERSION,
 };
 use crate::web::backend::{
     read_proc_rss_bytes, AdminBackend, ArticleInfobox, BatchEndpointProbe, BookDiskUsage,
@@ -747,6 +749,117 @@ impl AppRuntime {
         Ok(record)
     }
 
+    /// Exports a book's active index artifacts into a `.tar.zst` bundle file.
+    pub async fn export_index_bundle_to_path(
+        &self,
+        book_query: &str,
+        output: &Path,
+        parts: BundleParts,
+    ) -> Result<BundleMetadata> {
+        self.rescan_zims_sync()?;
+        let book = resolve_book_sync(&self.db, book_query)?
+            .ok_or_else(|| ZimtoniteError::NotFound(format!("book '{book_query}'")))?;
+        let indexes_dir = self.config.indexes_dir.clone();
+        let output_path = output.to_path_buf();
+
+        tokio::task::spawn_blocking(move || -> Result<BundleMetadata> {
+            if let Some(parent) = output_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            let tmp = output_path.with_extension(format!("tmp.{}", Uuid::new_v4()));
+            let res = (|| -> Result<BundleMetadata> {
+                let file = std::fs::File::create(&tmp)?;
+                export_book_bundle(&indexes_dir, &book, file, parts)
+            })();
+            match res {
+                Ok(meta) => {
+                    std::fs::rename(&tmp, &output_path)?;
+                    Ok(meta)
+                }
+                Err(err) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    Err(err)
+                }
+            }
+        })
+        .await
+        .map_err(|err| ZimtoniteError::Internal(format!("bundle export task panicked: {err}")))?
+    }
+
+    /// Imports a `.tar.zst` index bundle file into `indexes/` and updates SQLite state.
+    pub async fn import_index_bundle_from_path(
+        &self,
+        bundle_path: &Path,
+        book_override: Option<&str>,
+    ) -> Result<ImportBundleReport> {
+        self.rescan_zims_sync()?;
+        let book = match book_override {
+            Some(q) => resolve_book_sync(&self.db, q)?
+                .ok_or_else(|| ZimtoniteError::NotFound(format!("book '{q}'")))?,
+            None => {
+                let path_clone = bundle_path.to_path_buf();
+                let meta = tokio::task::spawn_blocking(move || peek_bundle_metadata(&path_clone))
+                    .await
+                    .map_err(|err| {
+                        ZimtoniteError::Internal(format!("bundle peek task panicked: {err}"))
+                    })??;
+                let books = self.db.list_books()?;
+                books
+                    .into_iter()
+                    .find(|b| b.uuid == meta.zim_uuid)
+                    .ok_or_else(|| {
+                        ZimtoniteError::NotFound(format!(
+                            "no local ZIM with UUID {} for bundle '{}'",
+                            meta.zim_uuid, meta.book_slug
+                        ))
+                    })?
+            }
+        };
+
+        let indexes_dir = self.config.indexes_dir.clone();
+        let spool_dir = self.config.spool_dir.clone();
+        let bundle_owned = bundle_path.to_path_buf();
+        let target_book = book.clone();
+
+        let report = tokio::task::spawn_blocking(move || -> Result<ImportBundleReport> {
+            let file = std::fs::File::open(&bundle_owned)?;
+            import_book_bundle(&indexes_dir, &spool_dir, &target_book, file)
+        })
+        .await
+        .map_err(|err| ZimtoniteError::Internal(format!("bundle import task panicked: {err}")))??;
+
+        let matched_provider = if let Some(ref manifest) = report.manifest {
+            self.db
+                .list_providers()?
+                .into_iter()
+                .find(|p| {
+                    p.adapter == manifest.adapter
+                        && p.model == manifest.model_id
+                        && p.dimensions == manifest.dimensions
+                })
+                .map(|p| p.id)
+                .or_else(|| book.provider_id.clone())
+        } else {
+            book.provider_id.clone()
+        };
+
+        self.db.update_book_index_state(
+            book.id,
+            report.resulting_status,
+            Some(CURRENT_CHUNKER_VERSION),
+            matched_provider.as_deref(),
+        )?;
+        if let Some(count) = report.article_count {
+            if count > 0 {
+                let _ = self.db.update_book_article_count(book.id, count);
+            }
+        }
+        self.index_cache.write().await.remove(&book.slug);
+        Ok(report)
+    }
+
     /// Scans `zims_dir` synchronously and upserts discovered archives into SQLite.
     pub fn rescan_zims_sync(&self) -> Result<RescanReport> {
         let paths = scan_zims_dir(&self.config.zims_dir)?;
@@ -804,6 +917,52 @@ impl AppRuntime {
 
             let prev = existing_before.get(&slug);
             let record = self.db.upsert_book(&new_book)?;
+            if record.index_status == IndexStatus::None {
+                let active_dir = book_index_dir(&self.config.indexes_dir, &record.slug);
+                let tantivy_dir = active_dir.join(TANTIVY_SUBDIR);
+                if tantivy_dir.exists() && TantivyBookIndex::open_readonly(&tantivy_dir).is_ok() {
+                    let valid_semantic = if active_dir.join(VECTORS_FILENAME).exists()
+                        && active_dir.join(MANIFEST_FILENAME).exists()
+                    {
+                        read_manifest(&active_dir)
+                            .ok()
+                            .filter(|m| verify_manifest(m, &record.uuid, None).is_ok())
+                            .map(|m| {
+                                self.db
+                                    .list_providers()
+                                    .ok()
+                                    .and_then(|ps| {
+                                        ps.into_iter()
+                                            .find(|p| {
+                                                p.adapter == m.adapter
+                                                    && p.model == m.model_id
+                                                    && p.dimensions == m.dimensions
+                                            })
+                                            .map(|p| p.id)
+                                    })
+                                    .or_else(|| record.provider_id.clone())
+                            })
+                    } else {
+                        None
+                    };
+
+                    if let Some(pid) = valid_semantic {
+                        let _ = self.db.update_book_index_state(
+                            record.id,
+                            IndexStatus::Semantic,
+                            Some(CURRENT_CHUNKER_VERSION),
+                            pid.as_deref(),
+                        );
+                    } else {
+                        let _ = self.db.update_book_index_state(
+                            record.id,
+                            IndexStatus::Keyword,
+                            Some(CURRENT_CHUNKER_VERSION),
+                            None,
+                        );
+                    }
+                }
+            }
             match prev {
                 None => added.push(record.slug),
                 Some(old)
@@ -1446,6 +1605,51 @@ impl AdminBackend for AppRuntime {
             self.index_cache.write().await.remove(slug);
         }
         Ok(report)
+    }
+
+    async fn export_index_bundle_stream(
+        &self,
+        slug: &str,
+        parts: BundleParts,
+    ) -> Result<tokio::sync::mpsc::Receiver<std::result::Result<Bytes, std::io::Error>>> {
+        let book = self
+            .db
+            .get_book_by_slug(slug)?
+            .ok_or_else(|| ZimtoniteError::NotFound(format!("book '{slug}'")))?;
+        let active_dir = book_index_dir(&self.config.indexes_dir, &book.slug);
+        let has_tantivy = matches!(parts, BundleParts::All | BundleParts::Keyword)
+            && active_dir.join(TANTIVY_SUBDIR).exists();
+        let has_vectors = matches!(parts, BundleParts::All | BundleParts::Semantic)
+            && active_dir.join(VECTORS_FILENAME).exists()
+            && active_dir.join(MANIFEST_FILENAME).exists();
+        if !has_tantivy && !has_vectors {
+            return Err(ZimtoniteError::NotFound(format!(
+                "no {} index artifacts available for '{}'",
+                parts, book.slug
+            )));
+        }
+
+        let indexes_dir = self.config.indexes_dir.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        tokio::task::spawn_blocking(move || {
+            let mut writer = ChannelWriter::new(tx.clone());
+            if let Err(err) = export_book_bundle(&indexes_dir, &book, &mut writer, parts) {
+                let _ = tx.blocking_send(Err(std::io::Error::other(err.to_string())));
+                return;
+            }
+            use std::io::Write;
+            let _ = writer.flush();
+        });
+        Ok(rx)
+    }
+
+    async fn import_index_bundle_path(
+        &self,
+        slug: &str,
+        bundle_path: &Path,
+    ) -> Result<ImportBundleReport> {
+        self.import_index_bundle_from_path(bundle_path, Some(slug))
+            .await
     }
 
     async fn save_uploaded_zim(&self, filename: &str, data: Bytes) -> Result<BookRecord> {
@@ -2384,6 +2588,43 @@ fn env_index_threads() -> Option<usize> {
     env_non_empty("ZIMTONITE_INDEX_THREADS")
         .and_then(|s| s.parse::<usize>().ok())
         .map(|n| n.clamp(1, 32))
+}
+
+struct ChannelWriter {
+    tx: tokio::sync::mpsc::Sender<std::result::Result<Bytes, std::io::Error>>,
+    buf: Vec<u8>,
+}
+
+impl ChannelWriter {
+    fn new(tx: tokio::sync::mpsc::Sender<std::result::Result<Bytes, std::io::Error>>) -> Self {
+        Self {
+            tx,
+            buf: Vec::with_capacity(64 * 1024),
+        }
+    }
+}
+
+impl std::io::Write for ChannelWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        if self.buf.len() >= 64 * 1024 {
+            self.flush()?;
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let chunk = Bytes::from(std::mem::replace(
+            &mut self.buf,
+            Vec::with_capacity(64 * 1024),
+        ));
+        self.tx
+            .blocking_send(Ok(chunk))
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "client disconnected"))
+    }
 }
 
 fn file_size_or_zero(path: &Path) -> u64 {

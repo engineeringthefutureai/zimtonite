@@ -26,9 +26,10 @@ tantivy = "0.25"
 usearch = "2.26"
 rusqlite = { version = "0.39", features = ["bundled"] }
 
-# ZIM reading, decompression, caching, and HTML parsing
+# ZIM reading, decompression, caching, bundles, and HTML parsing
 memmap2 = "0.9"
 zstd = "0.13"
+tar = "0.4"
 xz2 = { version = "0.1", features = ["static"] }
 lru = "0.19"
 scraper = "0.25"

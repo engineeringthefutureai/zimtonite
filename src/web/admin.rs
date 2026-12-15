@@ -5,7 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::{
-    extract::{Multipart, Path, Query, State},
+    body::Body,
+    extract::{DefaultBodyLimit, Multipart, Path, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
@@ -24,9 +25,10 @@ use uuid::Uuid;
 
 use crate::app::parse_url_list;
 use crate::config::Config;
+use crate::index::BundleParts;
 use crate::types::{
-    BookRecord, JobMode, JobProgressEvent, JobRecord, JobStage, JobStatus, ProviderAdapter,
-    ProviderConfig, SearchHit,
+    BookRecord, IndexStatus, JobMode, JobProgressEvent, JobRecord, JobStage, JobStatus,
+    ProviderAdapter, ProviderConfig, SearchHit,
 };
 use crate::web::auth::{
     build_session_cookie, check_admin_auth, clear_session_cookie, generate_mcp_token,
@@ -90,6 +92,18 @@ where
         .route(
             "/admin/library/{slug}/allow-scripts",
             post(library_toggle_scripts::<B>),
+        )
+        .route(
+            "/admin/library/{slug}/export",
+            get(library_export_bundle::<B>),
+        )
+        .route(
+            "/admin/library/{slug}/import",
+            post(library_import_bundle_for_slug::<B>).layer(DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/admin/library/import",
+            post(library_import_bundle_selected::<B>).layer(DefaultBodyLimit::disable()),
         )
         .route("/admin/library/{slug}/delete", post(library_delete::<B>))
         .route("/admin/books/add", get(add_book_page::<B>))
@@ -697,6 +711,11 @@ async fn library_page<B: AdminBackend + LibraryBackend>(
                                                 @if is_reindex { "Reindex" } @else { "Index" }
                                             }
                                         }
+                                        @if book.index_status != IndexStatus::None {
+                                            a href=(format!("/admin/library/{slug_enc}/export")) class="btn btn-secondary btn-sm" {
+                                                "Export"
+                                            }
+                                        }
                                         a href=(format!("/admin/library?confirm_delete={slug_enc}")) class="btn btn-danger btn-sm" {
                                             "Delete"
                                         }
@@ -705,6 +724,29 @@ async fn library_page<B: AdminBackend + LibraryBackend>(
                             }
                         }
                     }
+                }
+            }
+        }
+
+        @if !books.is_empty() {
+            section class="card stack-md" style="margin-top: var(--gutter-lg);" {
+                div class="card-header" {
+                    div {
+                        h2 class="type-title-md" { "Import index bundle" }
+                        p class="type-body-sm text-muted" {
+                            "Upload a portable .tar.zst keyword, semantic, or combined index built on another machine. Complements existing indexes without overwriting the other half."
+                        }
+                    }
+                }
+                form method="post" action="/admin/library/import" enctype="multipart/form-data" class="cluster" {
+                    input type="hidden" name="_csrf" value=(&session.csrf_token);
+                    select name="book_slug" required aria-label="Target book" class="select" style="width: auto;" {
+                        @for book in &books {
+                            option value=(&book.slug) { (&book.title) " (" (&book.slug) ")" }
+                        }
+                    }
+                    input type="file" name="bundle" accept=".tar.zst,.zst" required class="input" style="max-width: 320px;";
+                    button type="submit" class="btn btn-secondary btn-sm" { "Import bundle" }
                 }
             }
         }
@@ -759,6 +801,11 @@ fn render_admin_book_card(
                         @if is_reindex { "Reindex" } @else { "Index" }
                     }
                 }
+                @if book.index_status != IndexStatus::None {
+                    a href=(format!("/admin/library/{slug_enc}/export")) class="btn btn-secondary btn-sm" {
+                        "Export"
+                    }
+                }
                 a href=(format!("/admin/library?view=grid&confirm_delete={slug_enc}")) class="btn btn-danger btn-sm" {
                     "Delete"
                 }
@@ -808,6 +855,173 @@ async fn library_toggle_scripts<B: AdminBackend + LibraryBackend>(
     let allow = form.allow.as_deref() == Some("true");
     match state.backend.set_allow_scripts(&slug, allow).await {
         Ok(_) => Redirect::to("/admin/library").into_response(),
+        Err(err) => (err.status_code(), err.to_string()).into_response(),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ExportBundleQuery {
+    parts: Option<String>,
+}
+
+async fn library_export_bundle<B: AdminBackend + LibraryBackend>(
+    State(state): State<AdminState<B>>,
+    headers: HeaderMap,
+    Path(slug): Path<String>,
+    Query(params): Query<ExportBundleQuery>,
+) -> Response {
+    match require_admin_get(&state, &headers).await {
+        Ok(AuthGate::Ok(_)) => {}
+        Ok(AuthGate::Redirect(r)) => return r,
+        Err(r) => return r,
+    }
+    let parts = match params.parts.as_deref() {
+        Some(raw) => match raw.parse::<BundleParts>() {
+            Ok(p) => p,
+            Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+        },
+        None => BundleParts::All,
+    };
+
+    match state.backend.export_index_bundle_stream(&slug, parts).await {
+        Ok(rx) => {
+            let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+            let mut resp = (StatusCode::OK, Body::from_stream(stream)).into_response();
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/zstd"),
+            );
+            if let Ok(disp) = HeaderValue::from_str(&format!(
+                "attachment; filename=\"{slug}-{}-index.tar.zst\"",
+                parts.as_str()
+            )) {
+                resp.headers_mut().insert(header::CONTENT_DISPOSITION, disp);
+            }
+            resp
+        }
+        Err(err) => (err.status_code(), err.to_string()).into_response(),
+    }
+}
+
+async fn library_import_bundle_for_slug<B: AdminBackend + LibraryBackend>(
+    State(state): State<AdminState<B>>,
+    headers: HeaderMap,
+    Path(slug): Path<String>,
+    multipart: Multipart,
+) -> Response {
+    handle_library_bundle_import(&state, &headers, Some(slug), multipart).await
+}
+
+async fn library_import_bundle_selected<B: AdminBackend + LibraryBackend>(
+    State(state): State<AdminState<B>>,
+    headers: HeaderMap,
+    multipart: Multipart,
+) -> Response {
+    handle_library_bundle_import(&state, &headers, None, multipart).await
+}
+
+async fn handle_library_bundle_import<B: AdminBackend + LibraryBackend>(
+    state: &AdminState<B>,
+    headers: &HeaderMap,
+    path_slug: Option<String>,
+    mut multipart: Multipart,
+) -> Response {
+    use tokio::io::AsyncWriteExt;
+
+    let _ = std::fs::create_dir_all(&state.config.spool_dir);
+    let tmp_path = state
+        .config
+        .spool_dir
+        .join(format!(".bundle-upload-{}.tar.zst", Uuid::new_v4()));
+
+    struct UploadCleanup(std::path::PathBuf);
+    impl Drop for UploadCleanup {
+        fn drop(&mut self) {
+            if self.0.exists() {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+    }
+    let _cleanup = UploadCleanup(tmp_path.clone());
+
+    let mut csrf_field: Option<String> = None;
+    let mut form_slug: Option<String> = path_slug;
+    let mut wrote_bundle = false;
+
+    while let Ok(Some(mut field)) = multipart.next_field().await {
+        let name = field.name().unwrap_or_default().to_string();
+        if name == "_csrf" {
+            if let Ok(val) = field.text().await {
+                csrf_field = Some(val);
+            }
+        } else if name == "book_slug" && form_slug.is_none() {
+            if let Ok(val) = field.text().await {
+                let trimmed = val.trim().to_string();
+                if !trimmed.is_empty() {
+                    form_slug = Some(trimmed);
+                }
+            }
+        } else if name == "bundle" {
+            let mut file = match tokio::fs::File::create(&tmp_path).await {
+                Ok(f) => f,
+                Err(err) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("failed to create upload buffer: {err}"),
+                    )
+                        .into_response();
+                }
+            };
+            while let Ok(Some(chunk)) = field.chunk().await {
+                if let Err(err) = file.write_all(&chunk).await {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("failed to write uploaded bundle: {err}"),
+                    )
+                        .into_response();
+                }
+            }
+            if let Err(err) = file.flush().await {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to flush uploaded bundle: {err}"),
+                )
+                    .into_response();
+            }
+            wrote_bundle = true;
+        }
+    }
+
+    if let Err(resp) = require_admin_post(state, headers, csrf_field.as_deref()).await {
+        return resp;
+    }
+
+    let Some(slug) = form_slug else {
+        return (StatusCode::BAD_REQUEST, "missing target book slug").into_response();
+    };
+    if !wrote_bundle {
+        return (StatusCode::BAD_REQUEST, "missing bundle file upload").into_response();
+    }
+
+    match state
+        .backend
+        .import_index_bundle_path(&slug, &tmp_path)
+        .await
+    {
+        Ok(report) => {
+            let notice = format!(
+                "Imported bundle for '{}' (status: {}, tantivy: {}, vectors: {}).",
+                report.book_slug,
+                report.resulting_status,
+                report.imported_tantivy,
+                report.imported_vectors
+            );
+            Redirect::to(&format!(
+                "/admin/library?notice={}",
+                urlencoding::encode(&notice)
+            ))
+            .into_response()
+        }
         Err(err) => (err.status_code(), err.to_string()).into_response(),
     }
 }
@@ -1214,6 +1428,7 @@ async fn jobs_page<B: AdminBackend + LibraryBackend>(
                 }
             }
         }
+
     };
 
     let markup = admin_shell(
@@ -2008,6 +2223,7 @@ async fn render_providers_view<B: AdminBackend>(
                 }
             }
         }
+
     };
 
     let sheet = html! {
@@ -2317,6 +2533,29 @@ async fn debug_page<B: AdminBackend + LibraryBackend>(
                 }
             }
         }
+
+        @if !books.is_empty() {
+            section class="card stack-md" style="margin-top: var(--gutter-lg);" {
+                div class="card-header" {
+                    div {
+                        h2 class="type-title-md" { "Import index bundle" }
+                        p class="type-body-sm text-muted" {
+                            "Upload a portable .tar.zst keyword, semantic, or combined index built on another machine. Complements existing indexes without overwriting the other half."
+                        }
+                    }
+                }
+                form method="post" action="/admin/library/import" enctype="multipart/form-data" class="cluster" {
+                    input type="hidden" name="_csrf" value=(&session.csrf_token);
+                    select name="book_slug" required aria-label="Target book" class="select" style="width: auto;" {
+                        @for book in &books {
+                            option value=(&book.slug) { (&book.title) " (" (&book.slug) ")" }
+                        }
+                    }
+                    input type="file" name="bundle" accept=".tar.zst,.zst" required class="input" style="max-width: 320px;";
+                    button type="submit" class="btn btn-secondary btn-sm" { "Import bundle" }
+                }
+            }
+        }
     };
 
     let markup = admin_shell(
@@ -2477,6 +2716,7 @@ async fn system_page<B: AdminBackend + LibraryBackend>(
                 }
             }
         }
+
     };
 
     let markup = admin_shell(
