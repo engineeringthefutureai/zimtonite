@@ -319,7 +319,7 @@ def cmd_run(args) -> int:
     book = manifest["book_slug"]
     if not todo:
         log(f"all {len(shards)} shards already embedded for '{book}'")
-        print(f"next: zimtonite index {book} --external-embed")
+        print(f"next: rerun `zimtonite index {book} --external-embed` (same options) to ingest and activate")
         return 0
 
     hf_model = args.hf_model or (manifest["model_id"] if "/" in manifest["model_id"] else None)
@@ -519,7 +519,7 @@ def cmd_run(args) -> int:
     done = done_shards(export_dir, manifest)
     log(f"{len(done)}/{len(shards)} shards embedded; runtime {fmt_hours(time.time() - started)}")
     if len(done) == len(shards):
-        print(f"next: zimtonite index {book} --external-embed")
+        print(f"next: rerun `zimtonite index {book} --external-embed` (same options) to ingest and activate")
         return 0
     print(f"incomplete: rerun `{Path(sys.argv[0]).name} run {export_dir}` to continue")
     return EXIT_INCOMPLETE

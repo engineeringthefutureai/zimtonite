@@ -104,7 +104,7 @@ class DriverTest(unittest.TestCase):
         os.environ["FAKE_COLAB_FAIL_NEW"] = "1"
         manifest = make_export(self.export)
         self.assertEqual(self.run_driver(), 0, self.output)
-        self.assertIn("next: zimtonite index test_book --external-embed", self.output)
+        self.assertIn("zimtonite index test_book --external-embed", self.output)
         self.assert_vectors_match_chunks(manifest)
         names = [c[0] for c in self.calls()]
         self.assertEqual(names.count("new"), 2, "retried after pool exhaustion")
