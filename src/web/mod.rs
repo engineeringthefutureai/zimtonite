@@ -111,7 +111,12 @@ where
         .merge(assets::router())
         .merge(content::router(backend.clone()))
         .merge(reader::router(backend.clone()))
-        .merge(api::router(backend.clone(), metrics.clone()))
+        .merge(api::router(
+            backend.clone(),
+            metrics.clone(),
+            config.clone(),
+            sessions.clone(),
+        ))
         .merge(metrics::router(backend.clone(), metrics.clone()))
         .merge(admin::router(config, backend, sessions, metrics))
         .layer(middleware::from_fn_with_state(

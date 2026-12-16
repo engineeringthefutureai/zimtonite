@@ -3487,18 +3487,38 @@ mod tests {
         let (sid, _csrf) = sessions.create_session().await;
         let metrics = WebMetrics::new();
         let app = axum::Router::new()
-            .merge(crate::web::api::router(backend.clone(), metrics.clone()))
+            .merge(crate::web::api::router(
+                backend.clone(),
+                metrics.clone(),
+                cfg.clone(),
+                sessions.clone(),
+            ))
             .merge(crate::web::metrics::router(
                 backend.clone(),
                 metrics.clone(),
             ))
             .merge(router(cfg, backend, sessions, metrics));
 
+        for uri in ["/api/jobs".to_string(), format!("/api/jobs/{job_id}")] {
+            let anon_res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .body(Body::empty())
+                        .expect("req"),
+                )
+                .await
+                .expect("resp");
+            assert_eq!(anon_res.status(), StatusCode::UNAUTHORIZED);
+        }
+
         let api_res = app
             .clone()
             .oneshot(
                 Request::builder()
                     .uri(format!("/api/jobs/{job_id}"))
+                    .header(header::COOKIE, format!("{SESSION_COOKIE_NAME}={sid}"))
                     .body(Body::empty())
                     .expect("req"),
             )

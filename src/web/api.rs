@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
     Json, Router,
@@ -12,7 +12,9 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::config::Config;
 use crate::types::{JobStatus, SearchMode, SearchQuery, SearchResponse};
+use crate::web::auth::{check_admin_auth, AdminAuthState, SessionStore};
 use crate::web::backend::{AdminBackend, JobTelemetrySnapshot, LibraryBackend};
 use crate::web::metrics::WebMetrics;
 
@@ -36,6 +38,8 @@ pub struct HealthResponse {
 pub struct ApiState<B> {
     pub backend: Arc<B>,
     pub metrics: WebMetrics,
+    pub config: Config,
+    pub sessions: Arc<SessionStore>,
 }
 
 impl<B> Clone for ApiState<B> {
@@ -43,16 +47,31 @@ impl<B> Clone for ApiState<B> {
         Self {
             backend: self.backend.clone(),
             metrics: self.metrics.clone(),
+            config: self.config.clone(),
+            sessions: self.sessions.clone(),
         }
     }
 }
 
 /// Builds the `/api/*` JSON router.
-pub fn router<B>(backend: Arc<B>, metrics: WebMetrics) -> Router
+///
+/// `/api/jobs*` exposes job errors, provider IDs and spend, so it requires an
+/// admin session even when reader auth is off.
+pub fn router<B>(
+    backend: Arc<B>,
+    metrics: WebMetrics,
+    config: Config,
+    sessions: Arc<SessionStore>,
+) -> Router
 where
     B: LibraryBackend + AdminBackend + 'static,
 {
-    let state = ApiState { backend, metrics };
+    let state = ApiState {
+        backend,
+        metrics,
+        config,
+        sessions,
+    };
     Router::new()
         .route("/api/books", get(api_books::<B>))
         .route("/api/search", get(api_search::<B>))
@@ -124,7 +143,32 @@ async fn api_search<B: LibraryBackend + AdminBackend>(
     }
 }
 
-async fn api_jobs<B: LibraryBackend + AdminBackend>(State(state): State<ApiState<B>>) -> Response {
+/// Returns `Err(401)` unless the request carries a valid admin session.
+async fn require_admin<B: AdminBackend>(
+    state: &ApiState<B>,
+    headers: &HeaderMap,
+) -> std::result::Result<(), Response> {
+    match check_admin_auth(
+        &state.config,
+        state.backend.as_ref(),
+        &state.sessions,
+        headers,
+    )
+    .await
+    {
+        Ok(AdminAuthState::Authenticated(_)) => Ok(()),
+        Ok(_) => Err((StatusCode::UNAUTHORIZED, "admin authentication required").into_response()),
+        Err(err) => Err((err.status_code(), err.to_string()).into_response()),
+    }
+}
+
+async fn api_jobs<B: LibraryBackend + AdminBackend>(
+    State(state): State<ApiState<B>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = require_admin(&state, &headers).await {
+        return resp;
+    }
     match state.backend.list_jobs().await {
         Ok(jobs) => (StatusCode::OK, Json(jobs)).into_response(),
         Err(err) => (err.status_code(), err.to_string()).into_response(),
@@ -133,8 +177,12 @@ async fn api_jobs<B: LibraryBackend + AdminBackend>(State(state): State<ApiState
 
 async fn api_job_detail<B: LibraryBackend + AdminBackend>(
     State(state): State<ApiState<B>>,
+    headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Response {
+    if let Err(resp) = require_admin(&state, &headers).await {
+        return resp;
+    }
     match state.backend.get_job(id).await {
         Ok(Some(job)) => {
             let mut snap = JobTelemetrySnapshot::from_job(job);
