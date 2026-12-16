@@ -282,7 +282,14 @@ impl VectorSpoolWriter {
             std::fs::create_dir_all(parent)?;
         }
 
-        if path.exists() && existing_vectors > 0 {
+        if existing_vectors > 0 && !path.exists() {
+            return Err(ZimtoniteError::Index(format!(
+                "vector spool {} is missing but the checkpoint records {existing_vectors} embedded chunks; restart the semantic stage",
+                path.display()
+            )));
+        }
+
+        if existing_vectors > 0 {
             let expected_len = 12_u64 + existing_vectors * (8_u64 + u64::from(dimensions) * 4);
             let file = OpenOptions::new().read(true).write(true).open(path)?;
             let mut header = [0_u8; 12];
@@ -299,15 +306,25 @@ impl VectorSpoolWriter {
                     "vector spool dimensions mismatch: file has {file_dims}, expected {dimensions}"
                 )));
             }
-            if file.metadata()?.len() >= expected_len {
-                file.set_len(expected_len)?;
-                let mut file = file;
-                file.seek(SeekFrom::End(0))?;
-                return Ok(Self {
-                    writer: BufWriter::new(file),
-                    dimensions,
-                });
+            let actual_len = file.metadata()?.len();
+            if actual_len < expected_len {
+                // Recreating the file here would silently drop every vector the
+                // checkpoint counts as embedded, so fail loudly instead.
+                let record_bytes = 8_u64 + u64::from(dimensions) * 4;
+                let on_disk = actual_len.saturating_sub(12) / record_bytes;
+                return Err(ZimtoniteError::Index(format!(
+                    "vector spool {} holds {on_disk} vectors but the checkpoint records {existing_vectors}; restart the semantic stage",
+                    path.display()
+                )));
             }
+            // Drop any records written after the last checkpoint.
+            file.set_len(expected_len)?;
+            let mut file = file;
+            file.seek(SeekFrom::End(0))?;
+            return Ok(Self {
+                writer: BufWriter::new(file),
+                dimensions,
+            });
         }
 
         let file = File::create(path)?;
@@ -334,9 +351,14 @@ impl VectorSpoolWriter {
         Ok(())
     }
 
-    /// Flushes buffered vector records to disk.
+    /// Flushes buffered vector records and syncs them to disk.
+    ///
+    /// Callers checkpoint `chunks_embedded` right after this, so the data must be
+    /// durable before the checkpoint is, or a crash could leave the checkpoint
+    /// ahead of the spool.
     pub fn flush(&mut self) -> Result<()> {
         self.writer.flush()?;
+        self.writer.get_ref().sync_data()?;
         Ok(())
     }
 }
@@ -546,5 +568,30 @@ mod tests {
             Some((30, vec![0.9, 0.1, 0.2, 0.3]))
         );
         assert_eq!(r.read_next().expect("eof"), None);
+    }
+
+    #[test]
+    fn vector_spool_resume_refuses_spool_shorter_than_checkpoint() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = vector_spool_path(dir.path(), Uuid::new_v4());
+
+        // Checkpoint claims vectors but the spool file does not exist.
+        assert!(VectorSpoolWriter::create_or_resume(&path, 4, 3).is_err());
+
+        let mut w = VectorSpoolWriter::create_or_resume(&path, 4, 0).expect("create");
+        w.append(1, &[0.1, 0.2, 0.3, 0.4]).expect("v1");
+        w.append(2, &[0.5, 0.6, 0.7, 0.8]).expect("v2");
+        w.flush().expect("flush");
+        drop(w);
+
+        // Checkpoint is ahead of the spool: must error, not truncate to empty.
+        let err = VectorSpoolWriter::create_or_resume(&path, 4, 5)
+            .err()
+            .expect("error");
+        assert!(err.to_string().contains("holds 2 vectors"));
+        assert_eq!(
+            VectorSpoolReader::open(&path).expect("open").record_count(),
+            2
+        );
     }
 }

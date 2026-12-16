@@ -1373,9 +1373,14 @@ impl JobRunner {
         }
 
         loop {
-            if let Some(stopped) = self.check_control(job, ckpt, token)? {
+            // check_control saves a checkpoint on Pause/Cancel, so buffered vectors
+            // must reach disk first or the checkpoint would claim vectors the
+            // spool does not hold.
+            if token.signal() != JobControlSignal::Run {
                 abort_stage3!();
-                return Ok(Some(stopped));
+                if let Some(stopped) = self.check_control(job, ckpt, token)? {
+                    return Ok(Some(stopped));
+                }
             }
 
             if let Some(cap) = self.options.max_cost_usd {
@@ -1648,15 +1653,18 @@ impl JobRunner {
                 if unavailable_rounds == 1 || unavailable_rounds % 10 == 0 {
                     let _ = self.jobs.append_job_log(job.id, "warn", &msg);
                 }
+                vec_writer.flush()?;
                 self.save_checkpoint_with_rate(job, ckpt, 0.0, None, Some(msg))?;
 
                 let deadline = pool.earliest_probe_deadline().unwrap_or_else(|| {
                     tokio::time::Instant::now() + self.options.batch_probe_interval
                 });
                 loop {
-                    if let Some(stopped) = self.check_control(job, ckpt, token)? {
+                    if token.signal() != JobControlSignal::Run {
                         abort_stage3!();
-                        return Ok(Some(stopped));
+                        if let Some(stopped) = self.check_control(job, ckpt, token)? {
+                            return Ok(Some(stopped));
+                        }
                     }
                     let now = tokio::time::Instant::now();
                     if now >= deadline {
