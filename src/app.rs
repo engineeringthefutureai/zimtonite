@@ -611,6 +611,12 @@ impl RuntimeSearchCatalog {
             }
         };
 
+        // Belt and braces for the status filter: never serve an index built
+        // from a different ZIM snapshot than the one on disk now.
+        if manifest.as_ref().is_some_and(|m| m.zim_uuid != book.uuid) {
+            return Ok(None);
+        }
+
         let embedder = if vectors.is_some() {
             match book.provider_id.as_deref() {
                 Some(pid) => match self.db.get_provider(pid)? {
@@ -633,19 +639,26 @@ impl RuntimeSearchCatalog {
     }
 }
 
+/// Only books whose index matches the current ZIM are searchable. `Stale` means
+/// the ZIM was replaced (new UUID) after indexing, so the stored pointers
+/// (`entry_idx`, `section_ord`) would be re-extracted from the wrong archive.
+fn is_searchable_status(status: IndexStatus) -> bool {
+    matches!(status, IndexStatus::Keyword | IndexStatus::Semantic)
+}
+
 #[async_trait]
 impl SearchCatalog for RuntimeSearchCatalog {
     async fn resolve_books(&self, book_slug: Option<&str>) -> Result<Vec<SearchBookHandle>> {
         let books = match book_slug {
             Some(slug) => match resolve_book_sync(&self.db, slug)? {
-                Some(book) if book.index_status != IndexStatus::None => vec![book],
+                Some(book) if is_searchable_status(book.index_status) => vec![book],
                 _ => return Ok(Vec::new()),
             },
             None => self
                 .db
                 .list_books()?
                 .into_iter()
-                .filter(|b| b.index_status != IndexStatus::None)
+                .filter(|b| is_searchable_status(b.index_status))
                 .collect(),
         };
 
@@ -3204,6 +3217,14 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use tempfile::TempDir;
+
+    #[test]
+    fn stale_and_unindexed_books_are_not_searchable() {
+        assert!(is_searchable_status(IndexStatus::Keyword));
+        assert!(is_searchable_status(IndexStatus::Semantic));
+        assert!(!is_searchable_status(IndexStatus::Stale));
+        assert!(!is_searchable_status(IndexStatus::None));
+    }
 
     fn real_wikipedia_zim_path() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
