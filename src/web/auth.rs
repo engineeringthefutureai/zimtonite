@@ -132,28 +132,32 @@ pub fn hash_mcp_token(token: &str) -> Result<String> {
     Ok(hex_encode(&out))
 }
 
-/// Resolves the effective admin password hash from startup config or SQLite.
+/// Reports whether an admin password is configured, from startup config or SQLite.
 ///
-/// Precedence:
+/// Sources, in precedence order:
 /// 1. `--admin-password-hash` / `ZIMTONITE_ADMIN_PASSWORD_HASH`
-/// 2. `ZIMTONITE_ADMIN_PASSWORD` (hashed on demand)
+/// 2. `ZIMTONITE_ADMIN_PASSWORD`
 /// 3. SQLite `admin_password_hash` via [`AdminBackend::get_admin_password_hash`]
-pub async fn resolve_admin_password_hash<B: AdminBackend>(
-    config: &Config,
-    backend: &B,
-) -> Result<Option<String>> {
-    if let Some(ref hash) = config.admin_password_hash {
-        if !hash.trim().is_empty() {
-            return Ok(Some(hash.clone()));
-        }
+///
+/// This runs on every admin and reader-gate request, so it must stay cheap: it
+/// never hashes the plaintext password (Argon2 per request would let anonymous
+/// clients exhaust CPU and memory).
+pub async fn admin_password_is_set<B: AdminBackend>(config: &Config, backend: &B) -> Result<bool> {
+    if config
+        .admin_password_hash
+        .as_deref()
+        .is_some_and(|hash| !hash.trim().is_empty())
+    {
+        return Ok(true);
     }
-    if let Some(ref pass) = config.admin_password {
-        if !pass.is_empty() {
-            let hashed = hash_password(pass)?;
-            return Ok(Some(hashed));
-        }
+    if config
+        .admin_password
+        .as_deref()
+        .is_some_and(|pass| !pass.is_empty())
+    {
+        return Ok(true);
     }
-    backend.get_admin_password_hash().await
+    Ok(backend.get_admin_password_hash().await?.is_some())
 }
 
 /// Constant-time comparison helper for CSRF tokens.
@@ -180,7 +184,8 @@ pub fn verify_csrf_token(
     constant_time_eq(session.csrf_token.as_bytes(), candidate.as_bytes())
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+/// Compares byte strings without short-circuiting on the first mismatch.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -241,8 +246,7 @@ pub async fn check_admin_auth<B: AdminBackend>(
     sessions: &Arc<SessionStore>,
     headers: &HeaderMap,
 ) -> Result<AdminAuthState> {
-    let hash = resolve_admin_password_hash(config, backend).await?;
-    if hash.is_none() {
+    if !admin_password_is_set(config, backend).await? {
         return Ok(AdminAuthState::SetupRequired);
     }
     match sessions.get_from_headers(headers).await {

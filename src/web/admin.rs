@@ -31,9 +31,9 @@ use crate::types::{
     ProviderAdapter, ProviderConfig, SearchHit,
 };
 use crate::web::auth::{
-    build_session_cookie, check_admin_auth, clear_session_cookie, generate_mcp_token,
-    hash_password, resolve_admin_password_hash, verify_csrf_token, verify_password, AdminAuthState,
-    SessionInfo, SessionStore,
+    admin_password_is_set, build_session_cookie, check_admin_auth, clear_session_cookie,
+    constant_time_eq, generate_mcp_token, hash_password, verify_csrf_token, verify_password,
+    AdminAuthState, SessionInfo, SessionStore,
 };
 use crate::web::backend::{AdminBackend, JobTelemetrySnapshot, LibraryBackend, ProviderTestReport};
 use crate::web::layout::{
@@ -251,9 +251,9 @@ async fn setup_submit<B: AdminBackend + LibraryBackend>(
     State(state): State<AdminState<B>>,
     Form(form): Form<SetupForm>,
 ) -> Response {
-    match resolve_admin_password_hash(&state.config, state.backend.as_ref()).await {
-        Ok(Some(_)) => return Redirect::to("/admin/login").into_response(),
-        Ok(None) => {}
+    match admin_password_is_set(&state.config, state.backend.as_ref()).await {
+        Ok(true) => return Redirect::to("/admin/login").into_response(),
+        Ok(false) => {}
         Err(err) => return (err.status_code(), err.to_string()).into_response(),
     }
 
@@ -357,7 +357,9 @@ async fn login_submit<B: AdminBackend + LibraryBackend>(
         &state.config.admin_password,
     ) {
         (Some(hash), _) if !hash.trim().is_empty() => verify_password(&form.password, hash),
-        (_, Some(plain)) if !plain.is_empty() => form.password == *plain,
+        (_, Some(plain)) if !plain.is_empty() => {
+            constant_time_eq(form.password.as_bytes(), plain.as_bytes())
+        }
         _ => match state.backend.get_admin_password_hash().await {
             Ok(Some(hash)) => verify_password(&form.password, &hash),
             Ok(None) => return Redirect::to("/admin/setup").into_response(),

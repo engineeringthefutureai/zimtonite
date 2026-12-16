@@ -26,7 +26,7 @@ use crate::app::AppRuntime;
 use crate::config::Config;
 use crate::error::Result;
 use crate::mcp::{self, McpBackend};
-use crate::web::auth::{resolve_admin_password_hash, SessionStore};
+use crate::web::auth::{admin_password_is_set, SessionStore};
 use crate::web::backend::{AdminBackend, ContentBackend, LibraryBackend};
 use crate::web::metrics::WebMetrics;
 
@@ -81,11 +81,9 @@ async fn enforce_reader_auth<B: AdminBackend>(
         return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
     }
 
-    let has_pw = resolve_admin_password_hash(&gate.config, gate.backend.as_ref())
+    let has_pw = admin_password_is_set(&gate.config, gate.backend.as_ref())
         .await
-        .ok()
-        .flatten()
-        .is_some();
+        .unwrap_or(false);
 
     if has_pw {
         Redirect::to("/admin/login").into_response()
