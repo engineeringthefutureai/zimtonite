@@ -15,7 +15,6 @@ use axum::{
     routing::{get, post},
     Form, Router,
 };
-use bytes::Bytes;
 use futures::stream::Stream;
 use maud::{html, Html};
 use serde::Deserialize;
@@ -107,7 +106,10 @@ where
         )
         .route("/admin/library/{slug}/delete", post(library_delete::<B>))
         .route("/admin/books/add", get(add_book_page::<B>))
-        .route("/admin/books/upload", post(books_upload::<B>))
+        .route(
+            "/admin/books/upload",
+            post(books_upload::<B>).layer(DefaultBodyLimit::disable()),
+        )
         .route("/admin/books/rescan", post(books_rescan::<B>))
         .route("/admin/books/download", post(books_download::<B>))
         .route("/admin/jobs", get(jobs_page::<B>))
@@ -922,6 +924,17 @@ async fn library_import_bundle_selected<B: AdminBackend + LibraryBackend>(
     handle_library_bundle_import(&state, &headers, None, multipart).await
 }
 
+/// Removes a temporary upload file when the handler returns, on every path.
+struct UploadCleanup(std::path::PathBuf);
+
+impl Drop for UploadCleanup {
+    fn drop(&mut self) {
+        if self.0.exists() {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+}
+
 async fn handle_library_bundle_import<B: AdminBackend + LibraryBackend>(
     state: &AdminState<B>,
     headers: &HeaderMap,
@@ -936,14 +949,6 @@ async fn handle_library_bundle_import<B: AdminBackend + LibraryBackend>(
         .spool_dir
         .join(format!(".bundle-upload-{}.tar.zst", Uuid::new_v4()));
 
-    struct UploadCleanup(std::path::PathBuf);
-    impl Drop for UploadCleanup {
-        fn drop(&mut self) {
-            if self.0.exists() {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
-    }
     let _cleanup = UploadCleanup(tmp_path.clone());
 
     let mut csrf_field: Option<String> = None;
@@ -1218,21 +1223,99 @@ async fn books_upload<B: AdminBackend + LibraryBackend>(
     headers: HeaderMap,
     mut multipart: Multipart,
 ) -> Response {
+    use tokio::io::AsyncWriteExt;
+
+    // The body limit is lifted for this route, so reject anonymous clients from
+    // the session cookie before streaming anything to disk. CSRF lives in the
+    // body and is checked after the fields are read.
+    match check_admin_auth(
+        &state.config,
+        state.backend.as_ref(),
+        &state.sessions,
+        &headers,
+    )
+    .await
+    {
+        Ok(AdminAuthState::Authenticated(_)) => {}
+        Ok(AdminAuthState::SetupRequired) => return Redirect::to("/admin/setup").into_response(),
+        Ok(AdminAuthState::Unauthenticated) => {
+            return (StatusCode::UNAUTHORIZED, "authentication required").into_response()
+        }
+        Err(err) => return (err.status_code(), err.to_string()).into_response(),
+    }
+
+    // Stream into zims_dir so the final move is a rename on the same filesystem.
+    if let Err(err) = state.config.ensure_dirs() {
+        return (err.status_code(), err.to_string()).into_response();
+    }
+    let tmp_path = state
+        .config
+        .zims_dir
+        .join(format!(".upload-{}.zim.part", Uuid::new_v4()));
+    let _cleanup = UploadCleanup(tmp_path.clone());
+
     let mut csrf_field: Option<String> = None;
     let mut filename: Option<String> = None;
-    let mut file_bytes: Option<Bytes> = None;
+    let mut wrote_file = false;
 
-    while let Ok(Some(field)) = multipart.next_field().await {
+    loop {
+        let mut field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(err) => {
+                return (StatusCode::BAD_REQUEST, format!("invalid upload: {err}")).into_response()
+            }
+        };
         let name = field.name().unwrap_or("").to_string();
         if name == "_csrf" {
-            if let Ok(text) = field.text().await {
-                csrf_field = Some(text);
+            match field.text().await {
+                Ok(text) => csrf_field = Some(text),
+                Err(err) => {
+                    return (StatusCode::BAD_REQUEST, format!("invalid upload: {err}"))
+                        .into_response()
+                }
             }
         } else if name == "file" {
             filename = field.file_name().map(str::to_string);
-            if let Ok(bytes) = field.bytes().await {
-                file_bytes = Some(bytes);
+            let mut file = match tokio::fs::File::create(&tmp_path).await {
+                Ok(f) => f,
+                Err(err) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("failed to create upload buffer: {err}"),
+                    )
+                        .into_response();
+                }
+            };
+            loop {
+                match field.chunk().await {
+                    Ok(Some(chunk)) => {
+                        if let Err(err) = file.write_all(&chunk).await {
+                            return (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                format!("failed to write uploaded ZIM: {err}"),
+                            )
+                                .into_response();
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            format!("upload interrupted: {err}"),
+                        )
+                            .into_response()
+                    }
+                }
             }
+            if let Err(err) = file.sync_all().await {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to flush uploaded ZIM: {err}"),
+                )
+                    .into_response();
+            }
+            wrote_file = true;
         }
     }
 
@@ -1240,12 +1323,12 @@ async fn books_upload<B: AdminBackend + LibraryBackend>(
         return resp;
     }
 
-    let Some(bytes) = file_bytes else {
+    if !wrote_file {
         return (StatusCode::BAD_REQUEST, "missing uploaded ZIM file").into_response();
-    };
+    }
     let name = filename.unwrap_or_else(|| "upload.zim".to_string());
 
-    match state.backend.save_uploaded_zim(&name, bytes).await {
+    match state.backend.save_uploaded_zim(&name, &tmp_path).await {
         Ok(book) => {
             let notice = format!("Uploaded '{}'.", book.title);
             Redirect::to(&format!(
@@ -2993,6 +3076,7 @@ mod tests {
         books: Mutex<Vec<BookRecord>>,
         jobs: Mutex<Vec<JobRecord>>,
         providers: Mutex<Vec<ProviderConfig>>,
+        uploads: Mutex<Vec<(String, u64)>>,
         tx: broadcast::Sender<JobProgressEvent>,
     }
 
@@ -3007,6 +3091,7 @@ mod tests {
                 books: Mutex::new(Vec::new()),
                 jobs: Mutex::new(Vec::new()),
                 providers: Mutex::new(Vec::new()),
+                uploads: Mutex::new(Vec::new()),
                 tx,
             }
         }
@@ -3159,10 +3244,14 @@ mod tests {
         }
         async fn save_uploaded_zim(
             &self,
-            _filename: &str,
-            _data: Bytes,
+            filename: &str,
+            upload_path: &std::path::Path,
         ) -> crate::error::Result<BookRecord> {
-            Err(crate::error::ZimtoniteError::Internal("unused".to_string()))
+            let size = std::fs::metadata(upload_path)?.len();
+            self.uploads.lock().await.push((filename.to_string(), size));
+            Err(crate::error::ZimtoniteError::Validation(
+                "mock does not register books".to_string(),
+            ))
         }
         async fn queue_opds_download(
             &self,
@@ -3307,6 +3396,69 @@ mod tests {
             .expect("hash")
             .expect("some");
         assert!(stored_hash.starts_with("$argon2"));
+    }
+
+    #[tokio::test]
+    async fn zim_upload_streams_files_past_default_body_limit() {
+        let dir = tempfile::TempDir::new().expect("tmp");
+        let cfg = Config::with_data_dir(dir.path()).expect("cfg");
+        let hash = hash_password("admin-pass-123").expect("hash");
+        let backend = Arc::new(MockAdminBackend::new(Some(hash)));
+        let sessions = Arc::new(SessionStore::default());
+        let (sid, csrf) = sessions.create_session().await;
+        let app = router(cfg.clone(), backend.clone(), sessions, WebMetrics::new());
+
+        // Larger than axum's 2 MB default body limit.
+        let payload = vec![0x5a_u8; 3 * 1024 * 1024];
+        let boundary = "zt-test-boundary";
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"_csrf\"\r\n\r\n{csrf}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"big.zim\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(&payload);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let content_type = format!("multipart/form-data; boundary={boundary}");
+
+        let anon = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/books/upload")
+                    .header(header::CONTENT_TYPE, &content_type)
+                    .body(Body::from(body.clone()))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(anon.status(), StatusCode::UNAUTHORIZED);
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/books/upload")
+                    .header(header::COOKIE, format!("{SESSION_COOKIE_NAME}={sid}"))
+                    .header(header::CONTENT_TYPE, &content_type)
+                    .body(Body::from(body))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        // The mock rejects registration, but only after receiving the whole file.
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let uploads = backend.uploads.lock().await.clone();
+        assert_eq!(uploads, vec![("big.zim".to_string(), payload.len() as u64)]);
+
+        // The temporary upload buffer is cleaned up.
+        let leftovers: Vec<_> = std::fs::read_dir(&cfg.zims_dir)
+            .expect("zims dir")
+            .filter_map(|e| e.ok())
+            .collect();
+        assert!(leftovers.is_empty());
     }
 
     #[tokio::test]

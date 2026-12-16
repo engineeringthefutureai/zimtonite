@@ -400,8 +400,16 @@ pub trait AdminBackend: Send + Sync {
         ))
     }
 
-    /// Saves an uploaded `.zim` file into `zims_dir` and registers it in the catalog.
-    async fn save_uploaded_zim(&self, filename: &str, data: Bytes) -> Result<BookRecord>;
+    /// Validates an uploaded `.zim` already streamed to `upload_path`, moves it into
+    /// `zims_dir` as `filename`, and registers it in the catalog.
+    ///
+    /// `upload_path` should live inside `zims_dir` so the move is a cheap rename.
+    /// The file is consumed on success; on error the caller still owns it.
+    async fn save_uploaded_zim(
+        &self,
+        filename: &str,
+        upload_path: &std::path::Path,
+    ) -> Result<BookRecord>;
 
     /// Queues an OPDS / URL download job for a `.zim` archive.
     async fn queue_opds_download(&self, url: &str, title: Option<&str>) -> Result<JobRecord>;
@@ -625,7 +633,11 @@ impl AdminBackend for StubBackend {
         })
     }
 
-    async fn save_uploaded_zim(&self, _filename: &str, _data: Bytes) -> Result<BookRecord> {
+    async fn save_uploaded_zim(
+        &self,
+        _filename: &str,
+        _upload_path: &std::path::Path,
+    ) -> Result<BookRecord> {
         Err(ZimtoniteError::Internal(
             "storage backend not wired".to_string(),
         ))

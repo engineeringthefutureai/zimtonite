@@ -1757,27 +1757,19 @@ impl AdminBackend for AppRuntime {
             .await
     }
 
-    async fn save_uploaded_zim(&self, filename: &str, data: Bytes) -> Result<BookRecord> {
+    async fn save_uploaded_zim(
+        &self,
+        filename: &str,
+        upload_path: &std::path::Path,
+    ) -> Result<BookRecord> {
         let clean_name = sanitize_zim_filename(filename)?;
         self.config.ensure_dirs()?;
 
         let target = self.config.zims_dir.join(&clean_name);
-        let tmp = self
-            .config
-            .zims_dir
-            .join(format!(".{clean_name}.upload.{}", Uuid::new_v4()));
-
-        let tmp_clone = tmp.clone();
+        let upload = upload_path.to_path_buf();
         let target_clone = target.clone();
         let meta = tokio::task::spawn_blocking(move || -> Result<_> {
-            std::fs::write(&tmp_clone, &data)?;
-            let archive = match ZimArchive::open(&tmp_clone) {
-                Ok(a) => a,
-                Err(err) => {
-                    let _ = std::fs::remove_file(&tmp_clone);
-                    return Err(err);
-                }
-            };
+            let archive = ZimArchive::open(&upload)?;
             let meta = archive.metadata()?.clone();
             let filtered_count = if archive.entry_count() > 0 {
                 archive.count_article_entries()?
@@ -1785,7 +1777,11 @@ impl AdminBackend for AppRuntime {
                 meta.article_count
             };
             drop(archive);
-            std::fs::rename(&tmp_clone, &target_clone)?;
+            if std::fs::rename(&upload, &target_clone).is_err() {
+                // Upload buffer on another filesystem: copy, then drop the original.
+                std::fs::copy(&upload, &target_clone)?;
+                let _ = std::fs::remove_file(&upload);
+            }
             let size = std::fs::metadata(&target_clone)?.len();
             Ok((meta, filtered_count, size))
         })
