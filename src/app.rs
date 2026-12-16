@@ -1289,6 +1289,31 @@ impl AppRuntime {
     }
 }
 
+/// How long `delete_book` waits for cancelled indexing jobs to exit.
+const DELETE_JOB_STOP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Waits until none of `job_ids` has a registered control, which the spawned
+/// runner task removes once `run` returns. Returns `false` on timeout.
+async fn wait_for_jobs_to_stop(
+    controls: &Mutex<HashMap<Uuid, JobControl>>,
+    job_ids: &[Uuid],
+    timeout: Duration,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        {
+            let guard = controls.lock().await;
+            if job_ids.iter().all(|id| !guard.contains_key(id)) {
+                return true;
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 #[async_trait]
 impl ContentBackend for AppRuntime {
     async fn get_book(&self, slug: &str) -> Result<Option<BookRecord>> {
@@ -1653,13 +1678,23 @@ impl AdminBackend for AppRuntime {
             .ok_or_else(|| ZimtoniteError::NotFound(format!("book '{slug}'")))?;
 
         let jobs = self.db.list_jobs(Some(book.id), None)?;
+        let mut running = Vec::new();
         {
             let controls = self.job_controls.lock().await;
             for j in &jobs {
                 if let Some(ctrl) = controls.get(&j.id) {
                     ctrl.cancel();
+                    running.push(j.id);
                 }
             }
+        }
+        // The runner only notices the cancel at its next control check, and until
+        // it returns it may still write spool/staging files or promote an index.
+        // Deleting files underneath it would leave orphans, so wait for it.
+        if !wait_for_jobs_to_stop(&self.job_controls, &running, DELETE_JOB_STOP_TIMEOUT).await {
+            return Err(ZimtoniteError::Conflict(format!(
+                "indexing job for '{slug}' is still stopping; try deleting again shortly"
+            )));
         }
 
         let bytes_reclaimed = self.estimate_book_reclaim_bytes(slug).await?;
@@ -3213,6 +3248,26 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn wait_for_jobs_to_stop_waits_for_runner_exit() {
+        let controls: Arc<Mutex<HashMap<Uuid, JobControl>>> = Arc::default();
+        let id = Uuid::new_v4();
+        let (control, _token) = JobControl::new();
+        controls.lock().await.insert(id, control);
+
+        // Still registered: times out.
+        assert!(!wait_for_jobs_to_stop(&controls, &[id], Duration::from_millis(150)).await);
+
+        // Runner exits shortly after: wait succeeds.
+        let c2 = Arc::clone(&controls);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            c2.lock().await.remove(&id);
+        });
+        assert!(wait_for_jobs_to_stop(&controls, &[id], Duration::from_secs(5)).await);
+        assert!(wait_for_jobs_to_stop(&controls, &[], Duration::ZERO).await);
+    }
 
     #[test]
     fn stale_and_unindexed_books_are_not_searchable() {
