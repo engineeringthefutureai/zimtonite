@@ -193,17 +193,41 @@ fn apply_content_headers(headers: &mut HeaderMap, mime_type: &str, allow_scripts
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(content_csp(allow_scripts)),
     );
+    if is_font_mime(mime_type) {
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static("*"),
+        );
+    }
 }
 
 /// Returns the Content-Security-Policy header value for `/content/{book}/*`.
 ///
 /// Scripts are blocked (`script-src 'none'`) unless `allow_scripts` is explicitly enabled.
+/// When scripts are allowed, the response is also placed in a CSP `sandbox` *without*
+/// `allow-same-origin`: ZIM scripts then run in an opaque origin, so they cannot read
+/// same-origin admin pages (and their CSRF tokens) or ride the session cookie, since
+/// `/content/*` shares an origin with `/admin/*`.
 pub fn content_csp(allow_scripts: bool) -> &'static str {
     if allow_scripts {
-        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob:; object-src 'none'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'"
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob:; object-src 'none'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'; sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals allow-downloads"
     } else {
         "default-src 'self'; script-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob:; object-src 'none'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'"
     }
+}
+
+/// Fonts are fetched in CORS mode, and a sandboxed (opaque-origin) article page is
+/// cross-origin to this server, so font responses must allow any origin. Fonts carry
+/// no credentials-dependent data, so `*` is safe here.
+fn is_font_mime(mime_type: &str) -> bool {
+    let base = mime_type.split(';').next().unwrap_or("").trim();
+    base.starts_with("font/")
+        || base.eq_ignore_ascii_case("application/font-woff")
+        || base.eq_ignore_ascii_case("application/font-woff2")
+        || base.eq_ignore_ascii_case("application/x-font-woff")
+        || base.eq_ignore_ascii_case("application/x-font-ttf")
+        || base.eq_ignore_ascii_case("application/x-font-otf")
+        || base.eq_ignore_ascii_case("application/vnd.ms-fontobject")
 }
 
 /// Parses a single HTTP `Range: bytes=...` specification into inclusive `(start, end)` offsets.
@@ -521,6 +545,18 @@ mod tests {
             .expect("str");
         assert!(csp.contains("script-src 'self' 'unsafe-inline'"));
         assert!(!csp.contains("script-src 'none'"));
+        // Scripted ZIM pages must run in an opaque origin so they cannot reach /admin.
+        assert!(csp.contains("sandbox allow-scripts"));
+        assert!(!csp.contains("allow-same-origin"));
+    }
+
+    #[test]
+    fn font_mime_detection_covers_common_types() {
+        assert!(is_font_mime("font/woff2"));
+        assert!(is_font_mime("application/font-woff; charset=binary"));
+        assert!(is_font_mime("application/vnd.ms-fontobject"));
+        assert!(!is_font_mime("text/html"));
+        assert!(!is_font_mime("image/svg+xml"));
     }
 
     #[tokio::test]

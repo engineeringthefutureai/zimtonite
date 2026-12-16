@@ -155,7 +155,14 @@ async fn serve_font(Path(file): Path<String>) -> Response {
         "source-serif-4-600-latin-ext.woff2" => FONT_SOURCE_SERIF_600_LATIN_EXT,
         _ => return (StatusCode::NOT_FOUND, "font not found").into_response(),
     };
-    asset_response(bytes, "font/woff2")
+    let mut resp = asset_response(bytes, "font/woff2");
+    // zim-hdr.css is loaded by sandboxed (opaque-origin) ZIM pages, whose font
+    // fetches are cross-origin CORS requests.
+    resp.headers_mut().insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    resp
 }
 
 fn asset_response(body: &'static [u8], content_type: &'static str) -> Response {
@@ -234,6 +241,13 @@ mod tests {
         assert_eq!(
             font_res.headers().get(header::CONTENT_TYPE).unwrap(),
             "font/woff2"
+        );
+        assert_eq!(
+            font_res
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .unwrap(),
+            "*"
         );
 
         let hdr_css_res = app
