@@ -160,6 +160,17 @@ class DriverTest(unittest.TestCase):
         self.assertEqual(claims.read_owner(self.export, 1), "local@b60:1", "foreign claim kept")
         self.assertFalse((self.export / "claims" / "0000.claim").exists(), "own claims released")
 
+    def test_lost_launch_connection_is_retried(self):
+        make_export(self.export)
+        os.environ["FAKE_COLAB_LOSE_LAUNCH"] = "1"
+        try:
+            code = self.run_driver()
+        finally:
+            del os.environ["FAKE_COLAB_LOSE_LAUNCH"]
+        self.assertEqual(code, 0, self.output)
+        self.assertIn("worker launch 1/3: launch exec exited (1); launching again", self.output)
+        self.assertEqual(len(list(self.export.glob("vecs_*.f16.zst"))), 3)
+
     def test_nothing_to_do_does_not_provision(self):
         make_export(self.export, shards=1)
         self.assertEqual(self.run_driver(), 0)

@@ -7,7 +7,8 @@ Python and ``ZT_CONTENT_ROOT`` pointing at that directory. ``stop`` kills the
 worker recorded in ``zt/status.json`` and deletes the session.
 
 Env knobs: ``FAKE_COLAB_FAIL_NEW=N`` fails the first N ``new`` calls with a
-pool-exhausted error.
+pool-exhausted error; ``FAKE_COLAB_LOSE_LAUNCH=N`` drops the first N worker
+launch executions with "Connection was lost." before they run.
 """
 
 from __future__ import annotations
@@ -103,6 +104,11 @@ def main() -> int:
     elif args.cmd == "exec":
         require(args.session)
         env = dict(os.environ, ZT_CONTENT_ROOT=str(session_dir(args.session)))
+        with open(args.file, encoding="utf-8") as fh:
+            is_launch = "WORKER_ARGS_JSON" in fh.read()
+        if is_launch and bump("launches") <= int(os.environ.get("FAKE_COLAB_LOSE_LAUNCH", "0")):
+            print("RuntimeError: Connection was lost.", file=sys.stderr)
+            return 1
         return subprocess.run([sys.executable, args.file], env=env).returncode
     elif args.cmd == "usage":
         used = len(list((HOME / "sessions").glob("*"))) if (HOME / "sessions").exists() else 0

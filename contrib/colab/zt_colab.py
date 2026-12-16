@@ -163,23 +163,43 @@ print('ZTJSON:' + json.dumps({'ok': True, 'free_gb': __import__('shutil').disk_u
 LAUNCH = """
 import time
 args = json.loads(WORKER_ARGS_JSON)
-logf = open(ROOT + '/worker.log', 'ab')
-p = subprocess.Popen([sys.executable, ROOT + '/worker.py', '--root', ROOT, *args],
-                     stdout=logf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                     start_new_session=True, env=dict(os.environ, PYTHONUNBUFFERED='1'))
-print('ZTJSON:' + json.dumps({'pid': p.pid}), flush=True)
+pidfile = ROOT + '/worker.pid'
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+p = None
+try:
+    pid = int(open(pidfile).read())  # a relaunch adopts the worker it already started
+    if not alive(pid):
+        pid = None
+except (OSError, ValueError):
+    pid = None
+if pid is None:
+    logf = open(ROOT + '/worker.log', 'ab')
+    p = subprocess.Popen([sys.executable, ROOT + '/worker.py', '--root', ROOT, *args],
+                         stdout=logf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                         start_new_session=True, env=dict(os.environ, PYTHONUNBUFFERED='1'))
+    pid = p.pid
+    with open(pidfile, 'w') as fh:
+        fh.write(str(pid))
+print('ZTJSON:' + json.dumps({'pid': pid}), flush=True)
 # Keep this execution (and so the kernel) busy while the worker runs: Colab
 # reclaims sessions whose kernel stays idle.
-while p.poll() is None:
+while (p.poll() is None) if p else alive(pid):
     time.sleep(60)
     print('worker alive', time.strftime('%H:%M:%S'), flush=True)
-print('ZTJSON:' + json.dumps({'exit': p.returncode}), flush=True)
+print('ZTJSON:' + json.dumps({'exit': p.returncode if p else None}), flush=True)
 """
 
 # Re-attaches a busy execution to an already running worker (after the local
 # `colab exec` client of LAUNCH exited, e.g. on a dropped connection).
 # Compute units per hour measured on Colab Pro (2026-12); G4 is a third-party estimate.
 GPU_UNITS_PER_HOUR = {"T4": 1.32, "L4": 2.73, "A100": 9.59, "G4": 10.0, "H100": 15.0}
+
+LAUNCH_ATTEMPTS = 3
 
 ACTIVE_STATES = {"starting", "installing", "loading_model", "parity", "waiting_input", "embedding"}
 
@@ -577,21 +597,30 @@ def cmd_run(args) -> int:
             worker_args += ["--pip", *args.pip]
         worker_launched = True
         kernel_log = export_dir / lane_file("kernel.log")
-        holder = colab.exec_background(
-            f"WORKER_ARGS_JSON = {json.dumps(json.dumps(worker_args))}\n" + LAUNCH, kernel_log
-        )
-        holders.append(holder)
+        launch_code = f"WORKER_ARGS_JSON = {json.dumps(json.dumps(worker_args))}\n" + LAUNCH
         pid = None
-        deadline = time.time() + max(args.exec_timeout, 120.0)
-        while pid is None and time.time() < deadline:
-            time.sleep(2)
-            st0 = read_remote_status(colab, export_dir, quiet=True)
-            if st0 and st0.get("pid"):
-                pid = int(st0["pid"])
-            elif holder.poll() is not None:
-                raise ColabError(f"worker launch exec exited ({holder.returncode}); see {kernel_log}")
-        if pid is None:
-            raise ColabError(f"worker did not start within {args.exec_timeout:.0f}s; see {kernel_log}")
+        for attempt in range(1, LAUNCH_ATTEMPTS + 1):
+            # Relaunching is safe: LAUNCH adopts a worker that already started.
+            holder = colab.exec_background(launch_code, kernel_log)
+            holders.append(holder)
+            deadline = time.time() + max(args.exec_timeout, 120.0)
+            why = None
+            while pid is None and time.time() < deadline:
+                time.sleep(2)
+                st0 = read_remote_status(colab, export_dir, quiet=True)
+                if st0 and st0.get("pid"):
+                    pid = int(st0["pid"])
+                elif holder.poll() is not None:
+                    why = f"launch exec exited ({holder.returncode})"
+                    break
+            if pid is not None:
+                break
+            why = why or f"no worker status within {args.exec_timeout:.0f}s"
+            if holder.poll() is None:
+                holder.terminate()
+            if attempt == LAUNCH_ATTEMPTS:
+                raise ColabError(f"worker did not start after {attempt} launches ({why}); see {kernel_log}")
+            log(f"worker launch {attempt}/{LAUNCH_ATTEMPTS}: {why}; launching again")
         log(f"worker started (pid {pid}); pipelining {len(todo)} shards, {args.ahead} ahead")
         floor_hit = False
         last_state = "starting"
