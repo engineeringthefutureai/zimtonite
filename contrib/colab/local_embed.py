@@ -280,6 +280,28 @@ def pack_f16(vec: list[float]) -> bytes:
     return struct.pack(f"<{len(vec)}e", *vec)
 
 
+CHARS_PER_TOKEN = 4  # rough; only sizes requests
+
+
+def budget_batches(order: list[int], prompts: list[str], max_prompts: int, max_tokens: int) -> list[list[int]]:
+    """Splits ``order`` into requests of at most ``max_prompts`` prompts and about
+    ``max_tokens`` tokens, so long chunks travel in small requests. Long requests
+    make long GPU steps, which the Arc (xe) driver resets as hung."""
+    batches: list[list[int]] = []
+    cur: list[int] = []
+    cur_tokens = 0
+    for i in order:
+        t = len(prompts[i]) // CHARS_PER_TOKEN + 1
+        if cur and (len(cur) >= max_prompts or cur_tokens + t > max_tokens):
+            batches.append(cur)
+            cur, cur_tokens = [], 0
+        cur.append(i)
+        cur_tokens += t
+    if cur:
+        batches.append(cur)
+    return batches
+
+
 def process_shard(server: Server, export_dir: Path, shard: dict, manifest: dict, args,
                   progress: Progress, owner: str, stop: threading.Event) -> bool:
     idx = int(shard["index"])
@@ -296,7 +318,7 @@ def process_shard(server: Server, export_dir: Path, shard: dict, manifest: dict,
     if resumed:
         log(f"shard {idx}: resuming, {resumed:,}/{len(ids):,} chunks already embedded")
     todo = sorted((i for i in range(len(prompts)) if packed[i] is None), key=lambda i: len(prompts[i]))
-    batches = [todo[i:i + args.batch] for i in range(0, len(todo), args.batch)]
+    batches = budget_batches(todo, prompts, args.batch, args.request_tokens)
     with progress.lock:
         progress.left_chars += sum(len(prompts[i]) for i in todo)
     started = time.time()
@@ -434,6 +456,8 @@ def main() -> int:
     ap.add_argument("--max-shards", type=int, default=-1, help="stop after this many shards")
     ap.add_argument("--batch", type=int, default=64, help="prompts per request")
     ap.add_argument("--concurrency", type=int, default=4, help="parallel requests per server")
+    ap.add_argument("--request-tokens", type=int, default=16384,
+                    help="approximate token budget per request (long chunks go in smaller requests)")
     ap.add_argument("--parity-min", type=float, default=0.99)
     ap.add_argument("--timeout", type=float, default=600)
     ap.add_argument("--api-key-env", default="VLLM_API_KEY",

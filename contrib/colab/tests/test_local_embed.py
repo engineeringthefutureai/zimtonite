@@ -70,6 +70,17 @@ class FakeServer(BaseHTTPRequestHandler):
                          "usage": {"prompt_tokens": sum(len(p) // 4 for p in req["input"])}})
 
 
+class BudgetBatchesTest(unittest.TestCase):
+    def test_long_prompts_get_small_requests(self):
+        import local_embed
+        prompts = ["x" * 40] * 6 + ["y" * 4000] * 4  # ~11 and ~1001 tokens
+        batches = local_embed.budget_batches(list(range(10)), prompts, max_prompts=4, max_tokens=2100)
+        self.assertEqual(batches, [[0, 1, 2, 3], [4, 5, 6, 7], [8, 9]])
+        self.assertEqual(sorted(i for b in batches for i in b), list(range(10)))
+        # A single prompt above the budget still gets its own request.
+        self.assertEqual(local_embed.budget_batches([0], ["z" * 100000], 4, 100), [[0]])
+
+
 class LocalEmbedTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
