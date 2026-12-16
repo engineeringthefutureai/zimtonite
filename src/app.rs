@@ -979,7 +979,7 @@ impl AppRuntime {
             let Some(filename) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            let slug = slug_from_filename(filename);
+            let slug = pick_slug(filename, &self.db.list_books()?);
             if slug.is_empty() {
                 continue;
             }
@@ -1857,7 +1857,7 @@ impl AdminBackend for AppRuntime {
         .map_err(|err| ZimtoniteError::Internal(format!("upload task failed: {err}")))??;
 
         let (zim_meta, filtered_count, size_bytes) = meta;
-        let slug = slug_from_filename(&clean_name);
+        let slug = pick_slug(&clean_name, &self.db.list_books()?);
         let existing_allow = self
             .db
             .get_book_by_slug(&slug)?
@@ -1896,7 +1896,7 @@ impl AdminBackend for AppRuntime {
             .filter(|s| !s.is_empty())
             .unwrap_or("download.zim");
         let filename = sanitize_zim_filename(raw_filename)?;
-        let slug = slug_from_filename(&filename);
+        let slug = pick_slug(&filename, &self.db.list_books()?);
         let display_title = title
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -2963,11 +2963,34 @@ fn truncate_snippet(text: &str, max_chars: usize) -> String {
     cut
 }
 
+/// Returns the slug for `filename`, unique across `books`.
+///
+/// A file already in the catalog keeps its slug, so existing URLs and index
+/// directories stay stable. A new file whose derived slug is taken by a
+/// different file (e.g. `wiki.v2.zim` vs `wiki-v2.zim`) gets `-2`, `-3`, ...
+fn pick_slug(filename: &str, books: &[BookRecord]) -> String {
+    if let Some(book) = books.iter().find(|b| b.filename == filename) {
+        return book.slug.clone();
+    }
+    let base = slug_from_filename(filename);
+    if base.is_empty() || !books.iter().any(|b| b.slug == base) {
+        return base;
+    }
+    (2_u32..)
+        .map(|n| format!("{base}-{n}"))
+        .find(|candidate| !books.iter().any(|b| &b.slug == candidate))
+        .unwrap_or(base)
+}
+
 fn slug_from_filename(filename: &str) -> String {
-    let stem = filename
-        .strip_suffix(".zim")
-        .or_else(|| filename.strip_suffix(".ZIM"))
-        .unwrap_or(filename);
+    let stem = match filename.len().checked_sub(4) {
+        Some(cut)
+            if filename.is_char_boundary(cut) && filename[cut..].eq_ignore_ascii_case(".zim") =>
+        {
+            &filename[..cut]
+        }
+        _ => filename,
+    };
     let mut out = String::with_capacity(stem.len());
     for ch in stem.chars() {
         if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
@@ -3246,7 +3269,7 @@ async fn download_zim_to_dir(
     .await
     .map_err(|err| ZimtoniteError::Internal(format!("verify downloaded ZIM failed: {err}")))??;
 
-    let slug = slug_from_filename(filename);
+    let slug = pick_slug(filename, &db.list_books()?);
     db.upsert_book(&NewBook {
         slug,
         filename: filename.to_string(),
@@ -3324,6 +3347,44 @@ mod tests {
         });
         assert!(wait_for_jobs_to_stop(&controls, &[id], Duration::from_secs(5)).await);
         assert!(wait_for_jobs_to_stop(&controls, &[], Duration::ZERO).await);
+    }
+
+    #[test]
+    fn pick_slug_keeps_distinct_files_distinct() {
+        let now = Utc::now();
+        let book = |slug: &str, filename: &str| BookRecord {
+            id: 0,
+            slug: slug.to_string(),
+            filename: filename.to_string(),
+            title: String::new(),
+            language: String::new(),
+            description: String::new(),
+            snapshot_date: String::new(),
+            article_count: 0,
+            size_bytes: 0,
+            uuid: String::new(),
+            index_status: IndexStatus::None,
+            allow_scripts: false,
+            chunker_version: None,
+            provider_id: None,
+            created_at: now,
+            updated_at: now,
+        };
+
+        assert_eq!(slug_from_filename("Wiki.Zim"), "Wiki");
+        assert_eq!(pick_slug("wiki.v2.zim", &[]), "wiki-v2");
+
+        let books = vec![book("wiki-v2", "wiki.v2.zim")];
+        // Same file keeps its slug; a colliding new file gets a suffix.
+        assert_eq!(pick_slug("wiki.v2.zim", &books), "wiki-v2");
+        assert_eq!(pick_slug("wiki-v2.zim", &books), "wiki-v2-2");
+
+        let books = vec![
+            book("wiki-v2", "wiki.v2.zim"),
+            book("wiki-v2-2", "wiki-v2.zim"),
+        ];
+        assert_eq!(pick_slug("wiki v2.zim", &books), "wiki-v2-3");
+        assert_eq!(pick_slug("wiki-v2.zim", &books), "wiki-v2-2");
     }
 
     #[test]
