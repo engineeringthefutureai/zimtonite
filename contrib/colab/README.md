@@ -121,6 +121,9 @@ python3 contrib/colab/local_embed.py EXPORT_DIR \
     --order desc
 ```
 
+If the servers require a key (`vllm serve --api-key`), export it as
+`VLLM_API_KEY` first; `--api-key-env` names another variable.
+
 Every server must first pass the parity gate against the export's
 reference vectors (`--parity-min`, default 0.99), so a wrong model,
 prompt format or dtype is refused before any shard is written. Shards

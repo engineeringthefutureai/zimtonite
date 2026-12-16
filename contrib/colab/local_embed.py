@@ -48,15 +48,23 @@ class ContextTooLong(Exception):
 
 
 class Server:
-    def __init__(self, url: str, model: str | None, timeout: float):
+    def __init__(self, url: str, model: str | None, timeout: float, api_key: str | None = None):
         self.url = url.rstrip("/")
         self.timeout = timeout
-        self.model = model or self._first_model()
+        self.headers = {"Content-Type": "application/json"}
+        if api_key:
+            self.headers["Authorization"] = f"Bearer {api_key}"
+        try:
+            self.model = model or self._first_model()
+        except urllib.error.HTTPError as err:
+            if err.code == 401:
+                raise SystemExit(f"{self.url}: 401 Unauthorized; set the server's key in "
+                                 "$VLLM_API_KEY (or the variable named by --api-key-env)") from err
+            raise
 
     def _request(self, path: str, body: dict | None):
         data = json.dumps(body).encode() if body is not None else None
-        req = urllib.request.Request(self.url + path, data=data,
-                                     headers={"Content-Type": "application/json"})
+        req = urllib.request.Request(self.url + path, data=data, headers=self.headers)
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
             return json.load(resp)
 
@@ -224,6 +232,9 @@ def main() -> int:
     ap.add_argument("--concurrency", type=int, default=4, help="parallel requests per server")
     ap.add_argument("--parity-min", type=float, default=0.99)
     ap.add_argument("--timeout", type=float, default=600)
+    ap.add_argument("--api-key-env", default="VLLM_API_KEY",
+                    help="environment variable holding the servers' API key (default VLLM_API_KEY, "
+                         "then OPENAI_API_KEY); the key itself is never printed")
     ap.add_argument("--stop-on-error", action="store_true")
     args = ap.parse_args()
 
@@ -239,7 +250,8 @@ def main() -> int:
     log(f"{manifest['book_slug']}: {done}/{len(all_idx)} shards done; {len(candidates)} candidates, "
         f"dims={manifest['dimensions']}")
 
-    servers = [Server(u, args.model, args.timeout) for u in args.url]
+    api_key = os.environ.get(args.api_key_env) or os.environ.get("OPENAI_API_KEY")
+    servers = [Server(u, args.model, args.timeout, api_key) for u in args.url]
     for s in servers:
         parity_gate(s, manifest, args.parity_min)
 

@@ -37,11 +37,24 @@ class FakeServer(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    key = None
+
+    def _authorized(self):
+        if self.key and self.headers.get("Authorization") != f"Bearer {self.key}":
+            self._send(401, {"error": {"message": "Unauthorized"}})
+            return False
+        return True
+
     def do_GET(self):
+        if not self._authorized():
+            return
         self._send(200, {"data": [{"id": "fake-gemma"}]})
 
     def do_POST(self):
-        req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        if not self._authorized():
+            return
+        req = json.loads(body)
         if any(len(p) > MAX_CHARS for p in req["input"]):
             return self._send(400, {"error": {"message": "This model's maximum context length is 2048 tokens"}})
         vecs = self.backend.embed(req["input"])
@@ -74,10 +87,10 @@ class LocalEmbedTest(unittest.TestCase):
         (self.export / "spool_manifest.json").write_text(json.dumps(manifest))
         return manifest
 
-    def run_tool(self, *extra):
+    def run_tool(self, *extra, env=None):
         return subprocess.run([sys.executable, str(HERE.parent / "local_embed.py"), str(self.export),
                                "--url", self.url, "--batch", "2", *extra],
-                              capture_output=True, text=True, timeout=120)
+                              capture_output=True, text=True, timeout=120, env=env)
 
     def test_embeds_unclaimed_shards_in_colab_format(self):
         self.make()
@@ -96,6 +109,21 @@ class LocalEmbedTest(unittest.TestCase):
         self.assertIn("1 split", res.stdout)
         self.assertEqual(claims.read_owner(self.export, 2), "colab-a@vm:1")
         self.assertFalse((self.export / "claims" / "0001.claim").exists())
+
+    def test_api_key_from_environment(self):
+        import os
+        self.make()
+        FakeServer.key = "s3cret-test-key"
+        try:
+            res = self.run_tool("--shards", "1", env={**os.environ, "VLLM_API_KEY": ""})
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("401 Unauthorized", res.stdout + res.stderr)
+            res = self.run_tool("--shards", "1", env={**os.environ, "VLLM_API_KEY": "s3cret-test-key"})
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertNotIn("s3cret-test-key", res.stdout + res.stderr)
+            self.assertTrue((self.export / "vecs_0001.f16.zst").exists())
+        finally:
+            FakeServer.key = None
 
     def test_parity_mismatch_refuses(self):
         self.make(reference_ok=False)
