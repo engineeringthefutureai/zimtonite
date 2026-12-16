@@ -4,7 +4,7 @@ use std::sync::LazyLock;
 
 use axum::{
     extract::Path,
-    http::{header, HeaderValue, StatusCode},
+    http::{header, HeaderValue, StatusCode, Uri},
     response::{IntoResponse, Response},
     routing::get,
     Router,
@@ -12,6 +12,31 @@ use axum::{
 
 const CSS_ZIMTONITE: &[u8] = include_bytes!("../../assets/css/zimtonite.css");
 const JS_HTMX: &[u8] = include_bytes!("../../assets/js/htmx.min.js");
+
+// Generated from favicon.svg by `contrib/icons/render_icons.py`.
+const ICON_FAVICON_SVG: &[u8] = include_bytes!("../../assets/icons/favicon.svg");
+const ICON_FAVICON_ICO: &[u8] = include_bytes!("../../assets/icons/favicon.ico");
+const ICON_FAVICON_32: &[u8] = include_bytes!("../../assets/icons/favicon-32.png");
+const ICON_APPLE_TOUCH: &[u8] = include_bytes!("../../assets/icons/apple-touch-icon.png");
+const ICON_192: &[u8] = include_bytes!("../../assets/icons/icon-192.png");
+const ICON_512: &[u8] = include_bytes!("../../assets/icons/icon-512.png");
+const ICON_MASKABLE_512: &[u8] = include_bytes!("../../assets/icons/icon-maskable-512.png");
+const WEB_MANIFEST: &[u8] = include_bytes!("../../assets/icons/manifest.webmanifest");
+
+/// Root-level icon and manifest paths. Browsers and OSes probe several of these
+/// (`/favicon.ico`, `/apple-touch-icon.png`) without any `<link>` tag, e.g. on
+/// ZIM articles under `/content/*`, so they live at the site root.
+pub const ROOT_ICON_PATHS: &[&str] = &[
+    "/favicon.svg",
+    "/favicon.ico",
+    "/favicon-32.png",
+    "/apple-touch-icon.png",
+    "/apple-touch-icon-precomposed.png",
+    "/icon-192.png",
+    "/icon-512.png",
+    "/icon-maskable-512.png",
+    "/manifest.webmanifest",
+];
 
 const FONT_INTER_400_LATIN: &[u8] = include_bytes!("../../assets/fonts/inter-400-latin.woff2");
 const FONT_INTER_400_LATIN_EXT: &[u8] =
@@ -61,17 +86,45 @@ static ZIM_HDR_CSS: LazyLock<Vec<u8>> = LazyLock::new(|| {
 });
 
 const IMMUTABLE_CACHE: &str = "public, max-age=31536000, immutable";
+/// Icon URLs are unversioned, so they get a one-day cache instead.
+const FAVICON_CACHE: &str = "public, max-age=86400";
 
 /// Builds the `/static/*` asset router.
 pub fn router<S>() -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
 {
-    Router::new()
+    let mut router = Router::new();
+    for path in ROOT_ICON_PATHS {
+        router = router.route(path, get(serve_root_icon));
+    }
+    router
         .route("/static/css/zimtonite.css", get(serve_css))
         .route("/static/css/zim-hdr.css", get(serve_zim_hdr_css))
         .route("/static/js/htmx.min.js", get(serve_htmx))
         .route("/static/fonts/{file}", get(serve_font))
+}
+
+async fn serve_root_icon(uri: Uri) -> Response {
+    let (bytes, content_type) = match uri.path() {
+        "/favicon.svg" => (ICON_FAVICON_SVG, "image/svg+xml"),
+        "/favicon.ico" => (ICON_FAVICON_ICO, "image/x-icon"),
+        "/favicon-32.png" => (ICON_FAVICON_32, "image/png"),
+        "/apple-touch-icon.png" | "/apple-touch-icon-precomposed.png" => {
+            (ICON_APPLE_TOUCH, "image/png")
+        }
+        "/icon-192.png" => (ICON_192, "image/png"),
+        "/icon-512.png" => (ICON_512, "image/png"),
+        "/icon-maskable-512.png" => (ICON_MASKABLE_512, "image/png"),
+        "/manifest.webmanifest" => (WEB_MANIFEST, "application/manifest+json"),
+        _ => return (StatusCode::NOT_FOUND, "icon not found").into_response(),
+    };
+    let mut resp = asset_response(bytes, content_type);
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(FAVICON_CACHE),
+    );
+    resp
 }
 
 async fn serve_css() -> Response {
@@ -200,6 +253,62 @@ mod tests {
         let hdr_text = std::str::from_utf8(&hdr_body).expect("utf8");
         assert!(hdr_text.contains(".zim-hdr"));
         assert!(!hdr_text.contains("ul, ol {\n  padding: 0;"));
+
+        let favicon_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/favicon.svg")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(favicon_res.status(), StatusCode::OK);
+        assert_eq!(
+            favicon_res.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/svg+xml"
+        );
+        assert_eq!(
+            favicon_res.headers().get(header::CACHE_CONTROL).unwrap(),
+            FAVICON_CACHE
+        );
+
+        for (path, content_type) in [
+            ("/favicon.ico", "image/x-icon"),
+            ("/favicon-32.png", "image/png"),
+            ("/apple-touch-icon.png", "image/png"),
+            ("/apple-touch-icon-precomposed.png", "image/png"),
+            ("/icon-192.png", "image/png"),
+            ("/icon-512.png", "image/png"),
+            ("/icon-maskable-512.png", "image/png"),
+            ("/manifest.webmanifest", "application/manifest+json"),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .body(Body::empty())
+                        .expect("request"),
+                )
+                .await
+                .expect("response");
+            assert_eq!(res.status(), StatusCode::OK, "{path}");
+            assert_eq!(
+                res.headers().get(header::CONTENT_TYPE).unwrap(),
+                content_type,
+                "{path}"
+            );
+            let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .expect("bytes");
+            assert!(!body.is_empty(), "{path}");
+        }
+
+        let manifest: serde_json::Value =
+            serde_json::from_slice(WEB_MANIFEST).expect("manifest is valid JSON");
+        assert!(manifest["icons"].as_array().is_some_and(|i| i.len() == 4));
 
         let missing_font = app
             .oneshot(

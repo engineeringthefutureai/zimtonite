@@ -53,6 +53,7 @@ async fn enforce_reader_auth<B: AdminBackend>(
 ) -> Response {
     let path = req.uri().path();
     let bypass = path.starts_with("/static/")
+        || assets::ROOT_ICON_PATHS.contains(&path)
         || path.starts_with("/admin")
         || path == "/api/health"
         || path == "/metrics"

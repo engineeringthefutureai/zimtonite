@@ -49,6 +49,11 @@ pub fn page_shell(
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width, initial-scale=1.0";
                 title { (title) " — Zimtonite" }
+                link rel="icon" href="/favicon.ico" sizes="48x48";
+                link rel="icon" type="image/svg+xml" href="/favicon.svg";
+                link rel="apple-touch-icon" href="/apple-touch-icon.png";
+                link rel="manifest" href="/manifest.webmanifest";
+                meta name="theme-color" content="#0E7C7B";
                 link rel="stylesheet" href="/static/css/zimtonite.css";
                 script src="/static/js/htmx.min.js" defer {}
             }
