@@ -41,6 +41,7 @@ class FakeServer(BaseHTTPRequestHandler):
     key = None
     fail_next = 0  # answer this many embedding requests with 503 (outage)
     delay = 0.0  # seconds per embedding request
+    skew = False  # serve different vectors (a restarted server with another model)
 
     def _authorized(self):
         if self.key and self.headers.get("Authorization") != f"Bearer {self.key}":
@@ -65,7 +66,7 @@ class FakeServer(BaseHTTPRequestHandler):
         req = json.loads(body)
         if any(len(p) > MAX_CHARS for p in req["input"]):
             return self._send(400, {"error": {"message": "This model's maximum context length is 2048 tokens"}})
-        vecs = self.backend.embed(req["input"])
+        vecs = self.backend.embed([("other model " + p) if FakeServer.skew else p for p in req["input"]])
         self._send(200, {"data": [{"index": i, "embedding": v} for i, v in enumerate(vecs)],
                          "usage": {"prompt_tokens": sum(len(p) // 4 for p in req["input"])}})
 
@@ -235,6 +236,29 @@ class LocalEmbedTest(unittest.TestCase):
             FakeServer.fail_next = 0
         self.assertIn("claims released", out)
         self.assertFalse((self.export / "claims" / "0000.claim").exists(), out)
+
+    def test_server_back_with_other_model_is_caught(self):
+        self.make()
+        FakeServer.delay = 0.3
+        try:
+            proc = subprocess.Popen([sys.executable, str(HERE.parent / "local_embed.py"), str(self.export),
+                                     "--url", self.url, "--batch", "1", "--concurrency", "2", "--shards", "0"],
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            part = self.export / "partial" / "0000.part"
+            deadline = time.time() + 30
+            while time.time() < deadline and not (part.exists() and part.stat().st_size > 30):
+                time.sleep(0.2)
+            kept = part.stat().st_size
+            FakeServer.skew = True
+            FakeServer.fail_next = 3  # a short outage: the restart
+            out, _ = proc.communicate(timeout=60)
+        finally:
+            FakeServer.delay = 0.0
+            FakeServer.skew = False
+            FakeServer.fail_next = 0
+        self.assertIn("left out", out)
+        self.assertFalse((self.export / "vecs_0000.f16.zst").exists(), out)
+        self.assertEqual(part.stat().st_size, kept, "no result from the changed server was recorded")
 
     def test_parity_mismatch_refuses(self):
         self.make(reference_ok=False)

@@ -67,6 +67,12 @@ class Server:
         self.fixed_model = model
         self.model = model or ""
         self.checked = False  # passed the parity gate since it last came up
+        # Re-verification after an outage: until it passes, no result is returned.
+        self.verified = threading.Event()
+        self.verify_lock = threading.Lock()
+        self.verifier: int | None = None  # thread running the parity check
+        self.parity_check = None  # set by main(): runs the parity gate on this server
+        self.bad: str | None = None
 
     def _request(self, path: str, body: dict | None):
         data = json.dumps(body).encode() if body is not None else None
@@ -113,6 +119,7 @@ class Server:
         with self._down_lock:
             if self._down_since is None:
                 self._down_since = now
+                self.verified.clear()  # whatever comes back must pass parity again
                 log(f"{self.url}: unreachable ({err}); waiting up to {self.outage_secs / 60:.0f} min")
             down_for = now - self._down_since
         if down_for > self.outage_secs:
@@ -124,6 +131,23 @@ class Server:
             if self._down_since is not None:
                 log(f"{self.url}: back after {(time.time() - self._down_since) / 60:.1f} min")
                 self._down_since = None
+
+    def _verify(self) -> None:
+        """Runs the parity gate once after an outage; other threads wait for it."""
+        with self.verify_lock:
+            if self.bad:
+                raise Unusable(self.bad)
+            if self.verified.is_set():
+                return
+            self.verifier = threading.get_ident()
+            try:
+                self.parity_check()
+            except Unusable as err:
+                self.bad = str(err)
+                raise
+            finally:
+                self.verifier = None
+            self.verified.set()
 
     def embed(self, prompts: list[str]) -> tuple[list[list[float]], int]:
         """Returns (full vectors in input order, prompt tokens). Raises ContextTooLong."""
@@ -143,6 +167,8 @@ class Server:
                 self._outage(err)
                 continue
             self._recovered()
+            if self.parity_check and not self.verified.is_set() and self.verifier != threading.get_ident():
+                self._verify()
             rows = sorted(out["data"], key=lambda r: r["index"])
             return [r["embedding"] for r in rows], int((out.get("usage") or {}).get("prompt_tokens", 0))
 
@@ -404,7 +430,8 @@ def server_loop(server: Server, export_dir: Path, manifest: dict, candidates: li
             try:
                 if not server.wait_until_up(nothing_left):
                     return
-                parity_gate(server, manifest, args.parity_min)
+                server.verified.clear()
+                server._verify()
             except Unusable as err:
                 log(f"{err}; this server is left out")
                 return
@@ -494,9 +521,11 @@ def main() -> int:
     servers = [Server(u, args.model, args.timeout, api_key, args.outage_mins * 60) for u in args.url]
     for s in servers:  # servers that are up are checked now; the rest when they come up
         try:
+            s.parity_check = (lambda srv=s: parity_gate(srv, manifest, args.parity_min))
             if s.probe() is None:
                 parity_gate(s, manifest, args.parity_min)
                 s.checked = True
+                s.verified.set()
         except Unusable as err:
             raise SystemExit(str(err)) from err
         except RuntimeError:
