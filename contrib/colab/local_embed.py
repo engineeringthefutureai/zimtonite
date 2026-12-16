@@ -94,18 +94,18 @@ class Server:
         raise RuntimeError("unreachable")
 
 
-def embed_one_long(server: Server, prompt: str, dims: int, doc_prefix: str) -> list[float]:
+def embed_one_long(server: Server, prompt: str, dims: int, doc_prefix: str) -> tuple[list[float], int]:
     """Embeds an over-long prompt as the mean of normalized windows (as the Colab worker does)."""
     prefix = doc_prefix if doc_prefix and prompt.startswith(doc_prefix) else ""
     body = prompt[len(prefix):]
     for parts in (2, 3, 4, 6, 8, 12, 16):
         windows = [prefix + w for w in worker.split_body(body, parts)]
         try:
-            vecs, _ = server.embed(windows)
+            vecs, tokens = server.embed(windows)
         except ContextTooLong:
             continue
         pieces = [worker.truncate_normalize(v, dims) for v in vecs]
-        return worker.truncate_normalize([sum(c) / len(pieces) for c in zip(*pieces)], dims)
+        return worker.truncate_normalize([sum(c) / len(pieces) for c in zip(*pieces)], dims), tokens
     raise RuntimeError(f"{server.url}: prompt still too long after splitting into 16 windows")
 
 
@@ -119,7 +119,8 @@ def embed_batch(server: Server, prompts: list[str], dims: int, doc_prefix: str):
             a = embed_batch(server, prompts[:mid], dims, doc_prefix)
             b = embed_batch(server, prompts[mid:], dims, doc_prefix)
             return a[0] + b[0], a[1] + b[1], a[2] + b[2]
-        return [embed_one_long(server, prompts[0], dims, doc_prefix)], 0, 1
+        vec, tokens = embed_one_long(server, prompts[0], dims, doc_prefix)
+        return [vec], tokens, 1
 
 
 def parity_gate(server: Server, manifest: dict, minimum: float) -> float:
@@ -143,6 +144,18 @@ class Progress:
         self.tokens = 0
         self.started = time.time()
         self.shards_done = 0
+        self.chars = 0
+        self.left_chars = 0  # prompt chars still to embed in shards in progress
+        self.last = (time.time(), 0, 0, 0)
+
+    def window(self) -> tuple[float, float, float]:
+        """Chunks/s, tokens/s and chars/s since the previous call."""
+        with self.lock:
+            now, chunks, tokens, chars = time.time(), self.chunks, self.tokens, self.chars
+            t0, c0, k0, h0 = self.last
+            self.last = (now, chunks, tokens, chars)
+        secs = max(now - t0, 1e-6)
+        return (chunks - c0) / secs, (tokens - k0) / secs, (chars - h0) / secs
 
     def add(self, chunks: int, tokens: int) -> None:
         with self.lock:
@@ -161,6 +174,8 @@ def process_shard(server: Server, export_dir: Path, shard: dict, manifest: dict,
     order = sorted(range(len(prompts)), key=lambda i: len(prompts[i]))
     batches = [order[i:i + args.batch] for i in range(0, len(order), args.batch)]
     vectors: list = [None] * len(prompts)
+    with progress.lock:
+        progress.left_chars += sum(len(p) for p in prompts)
     started = time.time()
     splits = 0
     last_refresh = time.time()
@@ -171,12 +186,18 @@ def process_shard(server: Server, export_dir: Path, shard: dict, manifest: dict,
             if stop.is_set():
                 for f in futures:
                     f.cancel()
+                with progress.lock:
+                    progress.left_chars -= sum(len(p) for p, v in zip(prompts, vectors) if v is None)
                 return False
             vecs, tokens, n_split = fut.result()
             for i, v in zip(futures[fut], vecs):
                 vectors[i] = v
             splits += n_split
             progress.add(len(vecs), tokens)
+            done_chars = sum(len(prompts[i]) for i in futures[fut])
+            with progress.lock:
+                progress.chars += done_chars
+                progress.left_chars -= done_chars
             if time.time() - last_refresh > 60:
                 claims.refresh(export_dir, idx)
                 last_refresh = time.time()
@@ -273,9 +294,10 @@ def main() -> int:
     try:
         while any(t.is_alive() for t in threads):
             time.sleep(30)
-            secs = time.time() - progress.started
+            cps, tps, hps = progress.window()
+            eta = f"~{progress.left_chars / hps / 60:.0f} min" if hps > 0 else "?"
             log(f"{progress.shards_done} shards | {progress.chunks:,} chunks | "
-                f"{progress.chunks / secs:.0f} chunks/s | {progress.tokens / secs:,.0f} tok/s")
+                f"now {cps:.0f} chunks/s, {tps:,.0f} tok/s | current shards done in {eta}")
     except KeyboardInterrupt:
         log("interrupted; releasing claims ...")
         stop.set()
