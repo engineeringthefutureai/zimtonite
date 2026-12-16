@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -39,6 +40,7 @@ class FakeServer(BaseHTTPRequestHandler):
 
     key = None
     fail_next = 0  # answer this many embedding requests with 503 (outage)
+    delay = 0.0  # seconds per embedding request
 
     def _authorized(self):
         if self.key and self.headers.get("Authorization") != f"Bearer {self.key}":
@@ -55,6 +57,8 @@ class FakeServer(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers["Content-Length"]))
         if not self._authorized():
             return
+        if FakeServer.delay:
+            time.sleep(FakeServer.delay)
         if FakeServer.fail_next > 0:
             FakeServer.fail_next -= 1
             return self._send(503, {"error": {"message": "restarting"}})
@@ -174,6 +178,28 @@ class LocalEmbedTest(unittest.TestCase):
         self.assertIn("127.0.0.1:9/v1: not available", res.stdout)
         self.assertEqual(sorted(p.name for p in self.export.glob("vecs_*.f16.zst")),
                          ["vecs_0000.f16.zst", "vecs_0001.f16.zst", "vecs_0002.f16.zst"])
+
+    def test_kill_releases_claims_and_keeps_checkpoint(self):
+        import signal
+        import time
+        self.make()
+        FakeServer.delay = 0.5
+        try:
+            proc = subprocess.Popen([sys.executable, str(HERE.parent / "local_embed.py"), str(self.export),
+                                     "--url", self.url, "--batch", "1", "--concurrency", "1", "--shards", "0"],
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            part = self.export / "partial" / "0000.part"
+            deadline = time.time() + 30
+            while time.time() < deadline and not (part.exists() and part.stat().st_size > 30):
+                time.sleep(0.2)
+            proc.send_signal(signal.SIGTERM)
+            out, _ = proc.communicate(timeout=30)
+        finally:
+            FakeServer.delay = 0.0
+        self.assertIn("claims released", out)
+        self.assertFalse((self.export / "claims" / "0000.claim").exists(), out)
+        self.assertTrue(part.exists(), "checkpoint kept for the next run")
+        self.assertFalse((self.export / "vecs_0000.f16.zst").exists())
 
     def test_parity_mismatch_refuses(self):
         self.make(reference_ok=False)

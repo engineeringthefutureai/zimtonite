@@ -22,6 +22,7 @@ import concurrent.futures as cf
 import json
 import math
 import os
+import signal
 import struct
 import sys
 import threading
@@ -303,24 +304,38 @@ def process_shard(server: Server, export_dir: Path, shard: dict, manifest: dict,
     finished = False
     try:
         pool = cf.ThreadPoolExecutor(max_workers=args.concurrency)
-        futures = {pool.submit(embed_batch, server, [prompts[i] for i in b], dims, doc_prefix): b
-                   for b in batches}
+        queue = iter(batches)
+        in_flight: dict[cf.Future, list[int]] = {}
+
+        def submit_next() -> None:
+            b = next(queue, None)
+            if b is not None:
+                in_flight[pool.submit(embed_batch, server, [prompts[i] for i in b], dims, doc_prefix)] = b
+
+        # Only a few batches in flight: finished results are dropped as soon as
+        # they are packed, so memory stays flat (~100 MB of f16 per shard).
+        for _ in range(args.concurrency * 2):
+            submit_next()
         try:
-            for fut in cf.as_completed(futures):
-                if stop.is_set():
-                    return False
-                vecs, tokens, n_split = fut.result()
-                batch = futures[fut]
-                rows = [pack_f16(v) for v in vecs]
-                ckpt.append(batch, rows)
-                for i, row in zip(batch, rows):
-                    packed[i] = row
-                splits += n_split
-                progress.add(len(vecs), tokens)
-                done_chars = sum(len(prompts[i]) for i in batch)
-                with progress.lock:
-                    progress.chars += done_chars
-                    progress.left_chars -= done_chars
+            while in_flight:
+                done, _ = cf.wait(in_flight, return_when=cf.FIRST_COMPLETED)
+                for fut in done:
+                    if stop.is_set():
+                        return False
+                    batch = in_flight.pop(fut)
+                    vecs, tokens, n_split = fut.result()
+                    rows = [pack_f16(v) for v in vecs]
+                    del vecs
+                    ckpt.append(batch, rows)
+                    for i, row in zip(batch, rows):
+                        packed[i] = row
+                    splits += n_split
+                    progress.add(len(rows), tokens)
+                    done_chars = sum(len(prompts[i]) for i in batch)
+                    with progress.lock:
+                        progress.chars += done_chars
+                        progress.left_chars -= done_chars
+                    submit_next()
         finally:
             # Don't wait for requests in flight (they may be riding out an
             # outage): their results are simply not recorded.
@@ -430,6 +445,11 @@ def main() -> int:
                     help="how long to wait for a server that went away before failing its shard")
     ap.add_argument("--stop-on-error", action="store_true")
     args = ap.parse_args()
+
+    # Stop cleanly (claims released, checkpoints kept) on Ctrl-C and on a plain
+    # `kill`, also when started in the background, where shells ignore SIGINT.
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
 
     export_dir = Path(args.export_dir)
     manifest = json.loads((export_dir / MANIFEST).read_text(encoding="utf-8"))
