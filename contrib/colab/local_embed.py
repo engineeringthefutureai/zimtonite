@@ -191,6 +191,9 @@ def process_shard(server: Server, export_dir: Path, shard: dict, manifest: dict,
     return True
 
 
+ACTIVE: dict[int, str] = {}  # shard -> claim owner, released by main() on Ctrl-C
+
+
 def server_loop(server: Server, export_dir: Path, manifest: dict, candidates: list[int], args,
                 progress: Progress, stop: threading.Event, budget: list[int], lock: threading.Lock):
     shards = {int(s["index"]): s for s in manifest["shards"]}
@@ -206,6 +209,7 @@ def server_loop(server: Server, export_dir: Path, manifest: dict, candidates: li
                 return
             candidates.remove(idx)
             budget[0] -= 1
+            ACTIVE[idx] = owner
         log(f"{server.url}: claimed shard {idx}")
         try:
             if process_shard(server, export_dir, shards[idx], manifest, args, progress, owner, stop):
@@ -216,6 +220,8 @@ def server_loop(server: Server, export_dir: Path, manifest: dict, candidates: li
             stop.set() if args.stop_on_error else None
         finally:
             claims.release(export_dir, idx, owner)
+            with lock:
+                ACTIVE.pop(idx, None)
 
 
 def main() -> int:
@@ -273,8 +279,13 @@ def main() -> int:
     except KeyboardInterrupt:
         log("interrupted; releasing claims ...")
         stop.set()
-        for t in threads:
-            t.join(timeout=30)
+        # Workers may sit in a slow request; release their claims here so
+        # nobody has to wait for them to go stale.
+        with lock:
+            for idx, owner in list(ACTIVE.items()):
+                claims.release(export_dir, idx, owner)
+            ACTIVE.clear()
+        log("claims released")
     log(f"finished: {progress.shards_done} shards embedded locally")
     return 0
 
