@@ -683,6 +683,8 @@ pub struct AppRuntime {
     reextractor: Arc<ZimChunkReextractor>,
     search_engine: Arc<HybridSearchEngine>,
     job_controls: Arc<Mutex<HashMap<Uuid, JobControl>>>,
+    /// Slugs with an OPDS download task in flight in this process.
+    active_downloads: Arc<Mutex<HashSet<String>>>,
     job_events_tx: broadcast::Sender<JobProgressEvent>,
     openrouter_pricing: Arc<OpenRouterPricingCache>,
     recent_articles: Arc<Mutex<Vec<RecentArticle>>>,
@@ -719,6 +721,7 @@ impl AppRuntime {
             reextractor,
             search_engine,
             job_controls: Arc::new(Mutex::new(HashMap::new())),
+            active_downloads: Arc::new(Mutex::new(HashSet::new())),
             job_events_tx,
             openrouter_pricing: Arc::new(OpenRouterPricingCache::new()),
             recent_articles: Arc::new(Mutex::new(Vec::new())),
@@ -1286,6 +1289,36 @@ impl AppRuntime {
         });
 
         Ok(())
+    }
+}
+
+/// UUID prefix of the placeholder catalog row created while a ZIM downloads.
+const PENDING_DOWNLOAD_UUID_PREFIX: &str = "pending-download-";
+
+/// Rejects an OPDS download that would overwrite a library book or race
+/// another download of the same file.
+fn check_download_target(
+    slug: &str,
+    existing: Option<&BookRecord>,
+    file_exists: bool,
+    already_downloading: bool,
+) -> Result<()> {
+    if already_downloading {
+        return Err(ZimtoniteError::Conflict(format!(
+            "'{slug}' is already being downloaded"
+        )));
+    }
+    match existing {
+        Some(book) if !book.uuid.starts_with(PENDING_DOWNLOAD_UUID_PREFIX) => {
+            Err(ZimtoniteError::Conflict(format!(
+                "a book '{slug}' is already in the library; delete it before downloading it again"
+            )))
+        }
+        Some(_) => Ok(()),
+        None if file_exists => Err(ZimtoniteError::Conflict(format!(
+            "a ZIM file for '{slug}' already exists in the zims directory; rescan the library instead"
+        ))),
+        None => Ok(()),
     }
 }
 
@@ -1870,7 +1903,22 @@ impl AdminBackend for AppRuntime {
             .unwrap_or(&slug)
             .to_string();
 
-        let book = self.db.upsert_book(&NewBook {
+        // Never clobber a book that is already in the library: upsert_book would
+        // reset its catalog row at once, and the download would then replace the
+        // ZIM its index points to. Only a placeholder row from an earlier failed
+        // download may be reused.
+        let mut active = self.active_downloads.lock().await;
+        let existing = self.db.get_book_by_slug(&slug)?;
+        check_download_target(
+            &slug,
+            existing.as_ref(),
+            self.config.zims_dir.join(&filename).exists(),
+            active.contains(&slug),
+        )?;
+        active.insert(slug.clone());
+        drop(active);
+
+        let book = match self.db.upsert_book(&NewBook {
             slug: slug.clone(),
             filename: filename.clone(),
             title: display_title,
@@ -1879,9 +1927,15 @@ impl AdminBackend for AppRuntime {
             snapshot_date: String::new(),
             article_count: 0,
             size_bytes: 0,
-            uuid: format!("pending-download-{}", Uuid::new_v4()),
+            uuid: format!("{PENDING_DOWNLOAD_UUID_PREFIX}{}", Uuid::new_v4()),
             allow_scripts: false,
-        })?;
+        }) {
+            Ok(book) => book,
+            Err(err) => {
+                self.active_downloads.lock().await.remove(&slug);
+                return Err(err);
+            }
+        };
 
         let now = Utc::now();
         let job = JobRecord {
@@ -1918,6 +1972,8 @@ impl AdminBackend for AppRuntime {
         let events_tx = self.job_events_tx.clone();
         let url_owned = trimmed.to_string();
         let mut bg_job = job.clone();
+        let active_downloads = Arc::clone(&self.active_downloads);
+        let download_slug = slug.clone();
 
         tokio::spawn(async move {
             let outcome = download_zim_to_dir(
@@ -1943,6 +1999,7 @@ impl AdminBackend for AppRuntime {
                     &format!("download failed: {err}"),
                 );
             }
+            active_downloads.lock().await.remove(&download_slug);
         });
 
         Ok(job)
@@ -3267,6 +3324,38 @@ mod tests {
         });
         assert!(wait_for_jobs_to_stop(&controls, &[id], Duration::from_secs(5)).await);
         assert!(wait_for_jobs_to_stop(&controls, &[], Duration::ZERO).await);
+    }
+
+    #[test]
+    fn download_refuses_to_overwrite_library_books() {
+        let now = Utc::now();
+        let mut book = BookRecord {
+            id: 1,
+            slug: "wiki".to_string(),
+            filename: "wiki.zim".to_string(),
+            title: "Wiki".to_string(),
+            language: String::new(),
+            description: String::new(),
+            snapshot_date: String::new(),
+            article_count: 10,
+            size_bytes: 1,
+            uuid: "real-uuid".to_string(),
+            index_status: IndexStatus::Keyword,
+            allow_scripts: false,
+            chunker_version: None,
+            provider_id: None,
+            created_at: now,
+            updated_at: now,
+        };
+        assert!(check_download_target("wiki", Some(&book), true, false).is_err());
+        assert!(check_download_target("wiki", None, true, false).is_err());
+        assert!(check_download_target("wiki", None, false, true).is_err());
+        assert!(check_download_target("wiki", None, false, false).is_ok());
+
+        // Retrying an earlier failed download reuses its placeholder row.
+        book.uuid = format!("{PENDING_DOWNLOAD_UUID_PREFIX}x");
+        assert!(check_download_target("wiki", Some(&book), false, false).is_ok());
+        assert!(check_download_target("wiki", Some(&book), false, true).is_err());
     }
 
     #[test]
