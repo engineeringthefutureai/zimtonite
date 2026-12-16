@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 use std::fs::File;
 use std::num::NonZeroUsize;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use bytes::Bytes;
 use lru::LruCache;
@@ -80,6 +80,9 @@ pub struct ZimArchive {
     mime_types: Vec<String>,
     metadata: ZimMetadata,
     cluster_cache: Mutex<LruCache<u32, Arc<Vec<u8>>>>,
+    /// Directory indices of random-article candidates, built on first need by
+    /// [`Self::random_article_url`] for archives where random probing misses.
+    random_candidates: OnceLock<Vec<u32>>,
 }
 
 impl ZimArchive {
@@ -118,6 +121,7 @@ impl ZimArchive {
             mime_types,
             metadata: placeholder_meta,
             cluster_cache: Mutex::new(LruCache::new(cache_capacity)),
+            random_candidates: OnceLock::new(),
         };
 
         archive.metadata = archive.load_metadata(path)?;
@@ -213,6 +217,13 @@ impl ZimArchive {
     }
 
     /// Returns the `{namespace}/{url}` path of a random HTML content article.
+    ///
+    /// Picks uniformly among candidate articles. Random probing of directory
+    /// entries is tried first (cheap, and enough for article-dense archives such
+    /// as full Wikipedia). If every probe misses, as in small archives that are
+    /// mostly media and redirects, it samples from a cached list of all
+    /// candidates. Scanning forward from a random index instead would favour
+    /// whichever article follows the longest run of non-articles.
     pub fn random_article_url(&self) -> Result<Option<String>> {
         let total = self.header.entry_count;
         if total == 0 {
@@ -230,17 +241,36 @@ impl ZimArchive {
             }
         }
 
-        let start = rng.random_range(0..total);
-        for offset in 0..total {
-            let idx = (start + offset) % total;
-            if let Some(dir) = self.get_dir_entry(idx)? {
-                if self.is_usable_random_article(&dir)? {
-                    return Ok(Some(dir.full_url()));
+        let candidates = self.random_candidates()?;
+        if !candidates.is_empty() {
+            // Candidates are pre-filtered on directory metadata only; a few may
+            // still be meta-refresh stubs, so retry a bounded number of times.
+            for _ in 0..32 {
+                let idx = candidates[rng.random_range(0..candidates.len())];
+                if let Some(dir) = self.get_dir_entry(idx)? {
+                    if self.is_usable_random_article(&dir)? {
+                        return Ok(Some(dir.full_url()));
+                    }
                 }
             }
         }
 
         Ok(self.metadata.main_page_url.clone())
+    }
+
+    fn random_candidates(&self) -> Result<&[u32]> {
+        if let Some(list) = self.random_candidates.get() {
+            return Ok(list);
+        }
+        let mut list = Vec::new();
+        for idx in 0..self.header.entry_count {
+            if let Some(dir) = self.get_dir_entry(idx)? {
+                if is_random_article_candidate(&dir) {
+                    list.push(idx);
+                }
+            }
+        }
+        Ok(self.random_candidates.get_or_init(|| list))
     }
 
     fn is_usable_random_article(&self, dir: &ZimDirEntry) -> Result<bool> {
@@ -680,6 +710,54 @@ mod tests {
         // Random article picks C/Airship.
         let random_url = archive.random_article_url().unwrap().unwrap();
         assert_eq!(random_url, "C/Airship");
+    }
+
+    #[test]
+    fn random_article_is_uniform_when_articles_are_sparse() {
+        // Two articles separated by a long run of images: scanning forward from
+        // a random index would almost always land on "Beta".
+        let mut entries = vec![SyntheticEntry {
+            namespace: b'C',
+            url: "Alpha".to_string(),
+            title: "Alpha".to_string(),
+            mime_idx: 0,
+            data: b"<h1>Alpha</h1>".to_vec(),
+            redirect_to: None,
+        }];
+        for i in 0..400 {
+            entries.push(SyntheticEntry {
+                namespace: b'C',
+                url: format!("Alpha_img_{i:03}.png"),
+                title: String::new(),
+                mime_idx: 1,
+                data: vec![0x89, b'P', b'N', b'G'],
+                redirect_to: None,
+            });
+        }
+        entries.push(SyntheticEntry {
+            namespace: b'C',
+            url: "Beta".to_string(),
+            title: "Beta".to_string(),
+            mime_idx: 0,
+            data: b"<h1>Beta</h1>".to_vec(),
+            redirect_to: None,
+        });
+        let bytes = build_synthetic_zim(6, &["text/html", "image/png"], entries, 5, false, 0, true);
+        let tmp = write_temp_zim(&bytes);
+        let archive = ZimArchive::open(tmp.path()).unwrap();
+
+        let mut alpha = 0;
+        let mut beta = 0;
+        for _ in 0..400 {
+            match archive.random_article_url().unwrap().as_deref() {
+                Some("C/Alpha") => alpha += 1,
+                Some("C/Beta") => beta += 1,
+                other => panic!("unexpected random pick {other:?}"),
+            }
+        }
+        // Uniform gives ~200 each; the old forward scan gave Alpha only when a
+        // probe hit it directly (~15%). P(alpha < 120 | uniform) is negligible.
+        assert!(alpha >= 120 && beta >= 120, "alpha={alpha} beta={beta}");
     }
 
     #[test]
