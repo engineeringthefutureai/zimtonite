@@ -212,6 +212,30 @@ class LocalEmbedTest(unittest.TestCase):
         self.assertTrue(part.exists(), "checkpoint kept for the next run")
         self.assertFalse((self.export / "vecs_0000.f16.zst").exists())
 
+    def test_kill_during_outage_exits_promptly(self):
+        import signal
+        self.make()
+        FakeServer.delay = 0.3
+        try:
+            proc = subprocess.Popen([sys.executable, str(HERE.parent / "local_embed.py"), str(self.export),
+                                     "--url", self.url, "--batch", "1", "--concurrency", "2", "--shards", "0"],
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            part = self.export / "partial" / "0000.part"
+            deadline = time.time() + 30
+            while time.time() < deadline and not (part.exists() and part.stat().st_size > 30):
+                time.sleep(0.2)
+            FakeServer.fail_next = 10**6  # the server "crashes": requests ride out the outage
+            time.sleep(2)
+            t0 = time.time()
+            proc.send_signal(signal.SIGTERM)
+            out, _ = proc.communicate(timeout=20)
+            self.assertLess(time.time() - t0, 10, out)
+        finally:
+            FakeServer.delay = 0.0
+            FakeServer.fail_next = 0
+        self.assertIn("claims released", out)
+        self.assertFalse((self.export / "claims" / "0000.claim").exists(), out)
+
     def test_parity_mismatch_refuses(self):
         self.make(reference_ok=False)
         res = self.run_tool()

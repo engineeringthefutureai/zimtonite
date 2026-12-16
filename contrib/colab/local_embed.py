@@ -538,6 +538,11 @@ def main() -> int:
             ACTIVE.clear()
         log("claims released")
     log(f"finished: {progress.shards_done} shards embedded locally")
+    if stop.is_set():
+        # Request threads may still be riding out an outage; don't let the
+        # interpreter's exit hook wait for them (claims are already released).
+        sys.stdout.flush()
+        os._exit(0)
     return 0
 
 
