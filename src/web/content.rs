@@ -38,6 +38,22 @@ async fn content_book_root(Path(book): Path<String>) -> Response {
     Redirect::temporary(&format!("/content/{encoded}/")).into_response()
 }
 
+/// Builds a `/content/{book}/{path}` URL from a raw (decoded) ZIM path.
+///
+/// Each segment is percent-encoded, so ZIM paths containing `?`, `#`, `%` or
+/// spaces round-trip through the browser back to the same entry. Slashes are
+/// kept as segment separators.
+fn content_location(book: &str, zim_path: &str) -> String {
+    let encoded_book = urlencoding::encode(book);
+    let encoded_path = zim_path
+        .trim_start_matches('/')
+        .split('/')
+        .map(urlencoding::encode)
+        .collect::<Vec<_>>()
+        .join("/");
+    format!("/content/{encoded_book}/{encoded_path}")
+}
+
 async fn content_book_index<B: ContentBackend>(
     State(backend): State<Arc<B>>,
     Path(book): Path<String>,
@@ -50,9 +66,7 @@ async fn content_book_index<B: ContentBackend>(
 
     match backend.main_page_url(&book).await {
         Ok(Some(main_path)) => {
-            let clean = main_path.trim_start_matches('/');
-            let encoded_book = urlencoding::encode(&book);
-            Redirect::temporary(&format!("/content/{encoded_book}/{clean}")).into_response()
+            Redirect::temporary(&content_location(&book, &main_path)).into_response()
         }
         Ok(None) => error_response(ZimtoniteError::NotFound(format!(
             "main page for book '{book}'"
@@ -66,11 +80,7 @@ async fn random_article<B: ContentBackend>(
     Path(book): Path<String>,
 ) -> Response {
     match backend.random_article_url(&book).await {
-        Ok(Some(path)) => {
-            let clean = path.trim_start_matches('/');
-            let encoded_book = urlencoding::encode(&book);
-            Redirect::temporary(&format!("/content/{encoded_book}/{clean}")).into_response()
-        }
+        Ok(Some(path)) => Redirect::temporary(&content_location(&book, &path)).into_response(),
         Ok(None) => error_response(ZimtoniteError::NotFound(format!(
             "random article for book '{book}'"
         ))),
@@ -100,9 +110,7 @@ async fn content_entry<B: ContentBackend>(
     };
 
     if let Some(target) = resolved.redirect_url {
-        let clean = target.trim_start_matches('/');
-        let encoded_book = urlencoding::encode(&book);
-        return Redirect::temporary(&format!("/content/{encoded_book}/{clean}")).into_response();
+        return Redirect::temporary(&content_location(&book, &target)).into_response();
     }
 
     let mime = resolved.entry.mime_type.as_str();
@@ -450,6 +458,22 @@ mod tests {
                 },
             );
 
+            entries.insert(
+                ("wiki".to_string(), "A/Odd".to_string()),
+                ContentEntry {
+                    entry: ZimEntry {
+                        entry_idx: 4,
+                        url: "A/Odd".to_string(),
+                        title: "Odd".to_string(),
+                        mime_type: "text/html".to_string(),
+                        namespace: b'C',
+                        redirect_target: Some(5),
+                        data: Bytes::new(),
+                    },
+                    redirect_url: Some("A/What's On? 100%#1".to_string()),
+                },
+            );
+
             Self { books, entries }
         }
     }
@@ -615,6 +639,21 @@ mod tests {
         assert_eq!(
             redirect_res.headers().get(header::LOCATION).unwrap(),
             "/content/wiki/A/Airship"
+        );
+
+        let odd_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/content/wiki/A/Odd")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(
+            odd_res.headers().get(header::LOCATION).unwrap(),
+            "/content/wiki/A/What%27s%20On%3F%20100%25%231"
         );
 
         let random_res = app
