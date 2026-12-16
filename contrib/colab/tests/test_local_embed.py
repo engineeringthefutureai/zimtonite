@@ -38,6 +38,7 @@ class FakeServer(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     key = None
+    fail_next = 0  # answer this many embedding requests with 503 (outage)
 
     def _authorized(self):
         if self.key and self.headers.get("Authorization") != f"Bearer {self.key}":
@@ -54,6 +55,9 @@ class FakeServer(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers["Content-Length"]))
         if not self._authorized():
             return
+        if FakeServer.fail_next > 0:
+            FakeServer.fail_next -= 1
+            return self._send(503, {"error": {"message": "restarting"}})
         req = json.loads(body)
         if any(len(p) > MAX_CHARS for p in req["input"]):
             return self._send(400, {"error": {"message": "This model's maximum context length is 2048 tokens"}})
@@ -124,6 +128,52 @@ class LocalEmbedTest(unittest.TestCase):
             self.assertTrue((self.export / "vecs_0001.f16.zst").exists())
         finally:
             FakeServer.key = None
+
+    def test_resumes_from_checkpoint(self):
+        import struct
+        import local_embed
+        self.make()
+        # A checkpoint for shard 1 with chunk 2 done (with a marker vector) and a torn tail.
+        ck = local_embed.Checkpoint(self.export, 1, DIMS, 5)
+        ck.load()
+        marker = [1.0] + [0.0] * (DIMS - 1)
+        ck.append([2], [local_embed.pack_f16(marker)])
+        ck.close(remove=False)
+        with open(ck.path, "ab") as fh:
+            fh.write(struct.pack("<I", 3) + b"\x00\x01")  # torn record: dropped on resume
+        res = self.run_tool("--shards", "1")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("resuming, 1/5 chunks already embedded", res.stdout)
+        _, ids, vecs = worker.decode_vector_shard(worker.zstd_decompress(
+            (self.export / "vecs_0001.f16.zst").read_bytes()))
+        self.assertEqual(vecs[2], marker, "resumed vector kept, not recomputed")
+        _, prompts = worker.read_chunk_shard(str(self.export / "chunks_0001.jsonl.zst"))
+        expect = worker.truncate_normalize(FakeServer.backend.embed([prompts[3]])[0], DIMS)
+        self.assertGreater(worker.cosine(vecs[3], expect), 0.999, "torn record recomputed")
+        self.assertFalse(ck.path.exists(), "checkpoint removed once the shard is written")
+
+    def test_waits_out_a_server_outage(self):
+        self.make()
+        FakeServer.fail_next = 0
+        res = None
+        try:
+            FakeServer.fail_next = 4  # a burst of 503s, as while vLLM restarts
+            res = self.run_tool("--shards", "0", "--batch", "5")
+        finally:
+            FakeServer.fail_next = 0
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("unreachable", res.stdout)
+        self.assertIn("back after", res.stdout)
+        self.assertTrue((self.export / "vecs_0000.f16.zst").exists())
+
+    def test_one_server_down_the_other_does_all(self):
+        self.make()
+        dead = "http://127.0.0.1:9/v1"  # nothing listens on the discard port
+        res = self.run_tool("--shards", "0-2", "--url", dead)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("127.0.0.1:9/v1: not available", res.stdout)
+        self.assertEqual(sorted(p.name for p in self.export.glob("vecs_*.f16.zst")),
+                         ["vecs_0000.f16.zst", "vecs_0001.f16.zst", "vecs_0002.f16.zst"])
 
     def test_parity_mismatch_refuses(self):
         self.make(reference_ok=False)

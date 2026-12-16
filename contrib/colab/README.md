@@ -122,7 +122,16 @@ python3 contrib/colab/local_embed.py EXPORT_DIR \
 ```
 
 If the servers require a key (`vllm serve --api-key`), export it as
-`VLLM_API_KEY` first; `--api-key-env` names another variable.
+`VLLM_API_KEY` or put it in `~/.config/zimtonite/vllm-api-key`
+(`--api-key-env` / `--api-key-file` name others).
+
+Restarts and outages cost little. Every finished batch is appended to
+`partial/NNNN.part` in the export directory, so a rerun resumes a shard
+where it stopped. A server that is down or restarting is waited for:
+requests in progress retry for `--outage-mins` (10), then its shard
+goes back to the pool for another server to resume, and the server
+joins again (after a fresh parity check) once it answers. The run can
+start while a server is still down.
 
 Every server must first pass the parity gate against the export's
 reference vectors (`--parity-min`, default 0.99), so a wrong model,
