@@ -523,9 +523,8 @@ def main() -> int:
         try:
             s.parity_check = (lambda srv=s: parity_gate(srv, manifest, args.parity_min))
             if s.probe() is None:
-                parity_gate(s, manifest, args.parity_min)
+                s._verify()  # the parity gate, run once
                 s.checked = True
-                s.verified.set()
         except Unusable as err:
             raise SystemExit(str(err)) from err
         except RuntimeError:
