@@ -140,7 +140,16 @@ class Colab:
         return proc
 
     def usage(self) -> tuple[float | None, float | None]:
-        proc = self.run(["usage"], timeout=120, check=False)
+        """Returns (balance, rate); (None, None) when the CLI fails or hangs.
+
+        A failed balance check must never end a run: callers treat None as
+        "unknown" and try again on the next poll.
+        """
+        try:
+            proc = self.run(["usage"], timeout=120, check=False)
+        except ColabError as err:
+            log(f"compute-unit check failed ({err}); will retry")
+            return None, None
         text = proc.stdout + proc.stderr
         bal = re.search(r"balance:\s*([0-9.]+)", text, re.I)
         rate = re.search(r"rate:\s*([0-9.]+)", text, re.I)

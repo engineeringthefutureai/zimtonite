@@ -347,5 +347,19 @@ class WorkerTest(unittest.TestCase):
             self.assertIn("parity gate failed", status["error"])
 
 
+class UsageCheckTest(unittest.TestCase):
+    def test_hung_usage_check_is_not_fatal(self):
+        colab = zt_colab.Colab(["colab"], "s")
+
+        def hang(*_args, **_kwargs):
+            raise zt_colab.ColabError("`colab usage` timed out after 120s")
+
+        colab.run = hang
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(colab.usage(), (None, None))
+        self.assertIn("compute-unit check failed", out.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()
