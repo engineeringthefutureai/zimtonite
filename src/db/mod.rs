@@ -128,7 +128,7 @@ mod tests {
             id: id.to_string(),
             name: "Local Ollama".to_string(),
             adapter: ProviderAdapter::OpenAiCompatible,
-            base_url: "http://aries-ai.lan:11435/v1".to_string(),
+            base_url: "http://localhost:11434/v1".to_string(),
             batch_urls: Vec::new(),
             model: "embeddinggemma-2:latest".to_string(),
             dimensions: 256,
@@ -256,7 +256,7 @@ mod tests {
         fallback.batch_urls.clear();
         assert_eq!(
             fallback.effective_batch_urls(),
-            vec!["http://aries-ai.lan:11435/v1".to_string()]
+            vec!["http://localhost:11434/v1".to_string()]
         );
 
         assert_eq!(db.list_providers().expect("list").len(), 1);

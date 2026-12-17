@@ -452,12 +452,6 @@ mod tests {
         if local.exists() {
             return Some(local);
         }
-        let shared = PathBuf::from(
-            "/home/kiryl/agy-workspace/zimtonite/zims/wikipedia_en_100_full_2026-11.zim",
-        );
-        if shared.exists() {
-            return Some(shared);
-        }
         None
     }
 

@@ -101,7 +101,7 @@ mod tests {
             id: "local".to_string(),
             name: "Local Ollama".to_string(),
             adapter: ProviderAdapter::OpenAiCompatible,
-            base_url: "http://aries-ai.lan:11435/v1".to_string(),
+            base_url: "http://localhost:11434/v1".to_string(),
             batch_urls: Vec::new(),
             model: "embeddinggemma-2:latest".to_string(),
             dimensions: 256,
@@ -117,7 +117,13 @@ mod tests {
 
     #[tokio::test]
     async fn live_ollama_embeddinggemma_768_and_256_dims_if_reachable() {
-        let base_url = "http://aries-ai.lan:11435/v1";
+        // Opt-in: point ZIMTONITE_TEST_OLLAMA_URL at an Ollama /v1 endpoint
+        // serving embeddinggemma-2, e.g. http://localhost:11434/v1.
+        let Ok(base_url) = std::env::var("ZIMTONITE_TEST_OLLAMA_URL") else {
+            eprintln!("skipping live Ollama test: ZIMTONITE_TEST_OLLAMA_URL not set");
+            return;
+        };
+        let base_url = base_url.trim_end_matches('/');
         let probe_client = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(2))
             .timeout(std::time::Duration::from_secs(5))
