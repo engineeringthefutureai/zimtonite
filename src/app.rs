@@ -49,9 +49,9 @@ use crate::search::{
     SearchEngineConfig, SearchService,
 };
 use crate::types::{
-    BookRecord, ChunkKind, ChunkPointer, ExtractedChunk, IndexStatus, JobMode, JobProgressEvent,
-    JobRecord, JobStage, JobStatus, ProviderAdapter, ProviderConfig, SearchHit, SearchMode,
-    SearchQuery, SearchResponse, CURRENT_CHUNKER_VERSION,
+    BookRecord, ChunkKind, ChunkPointer, ExtractedChunk, IndexManifest, IndexStatus, JobMode,
+    JobProgressEvent, JobRecord, JobStage, JobStatus, ProviderAdapter, ProviderConfig, SearchHit,
+    SearchMode, SearchQuery, SearchResponse, CURRENT_CHUNKER_VERSION,
 };
 use crate::web::backend::{
     read_proc_rss_bytes, AdminBackend, ArticleInfobox, BatchEndpointProbe, BookDiskUsage,
@@ -617,16 +617,15 @@ impl RuntimeSearchCatalog {
             return Ok(None);
         }
 
-        let embedder = if vectors.is_some() {
-            match book.provider_id.as_deref() {
-                Some(pid) => match self.db.get_provider(pid)? {
-                    Some(cfg) => Some(create_embed_client(&cfg)?),
+        let embedder = match (&vectors, &manifest) {
+            (Some(_), Some(manifest)) => {
+                let providers = self.db.list_providers()?;
+                match select_query_provider(book.provider_id.as_deref(), &providers, manifest) {
+                    Some(cfg) => Some(create_embed_client(cfg)?),
                     None => None,
-                },
-                None => None,
+                }
             }
-        } else {
-            None
+            _ => None,
         };
 
         Ok(Some(SearchBookHandle {
@@ -936,11 +935,7 @@ impl AppRuntime {
             self.db
                 .list_providers()?
                 .into_iter()
-                .find(|p| {
-                    p.adapter == manifest.adapter
-                        && p.model == manifest.model_id
-                        && p.dimensions == manifest.dimensions
-                })
+                .find(|p| provider_matches_manifest(p, manifest))
                 .map(|p| p.id)
                 .or_else(|| book.provider_id.clone())
         } else {
@@ -3323,11 +3318,103 @@ async fn send_job_webhook_if_configured(db: &Database, job: &JobRecord) {
     }
 }
 
+/// Whether `provider` embeds with the adapter, model and dimensions an index was built with.
+fn provider_matches_manifest(provider: &ProviderConfig, manifest: &IndexManifest) -> bool {
+    provider.adapter == manifest.adapter
+        && provider.model == manifest.model_id
+        && provider.dimensions == manifest.dimensions
+}
+
+/// Picks the provider that embeds queries for a semantic index.
+///
+/// The provider recorded on the book wins, even if it no longer matches the
+/// manifest: the search engine then refuses the query loudly. Without one
+/// (no provider matched when the index was built or imported), any provider
+/// matching the manifest is used, so adding or fixing a provider later is
+/// enough and no re-import is needed.
+fn select_query_provider<'a>(
+    book_provider_id: Option<&str>,
+    providers: &'a [ProviderConfig],
+    manifest: &IndexManifest,
+) -> Option<&'a ProviderConfig> {
+    if let Some(recorded) = book_provider_id.and_then(|id| providers.iter().find(|p| p.id == id)) {
+        return Some(recorded);
+    }
+    providers
+        .iter()
+        .find(|p| provider_matches_manifest(p, manifest))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::{NormalizationKind, VectorQuantization};
     use std::path::PathBuf;
     use tempfile::TempDir;
+
+    fn provider(id: &str, model: &str, dims: u32) -> ProviderConfig {
+        ProviderConfig {
+            id: id.to_string(),
+            name: id.to_string(),
+            adapter: ProviderAdapter::OpenAiCompatible,
+            base_url: "http://localhost:11434/v1".to_string(),
+            batch_urls: Vec::new(),
+            model: model.to_string(),
+            dimensions: dims,
+            api_key: None,
+            is_cloud: false,
+            query_prefix: None,
+            doc_prefix: None,
+            cost_per_million_tokens: None,
+        }
+    }
+
+    fn manifest_for(model: &str, dims: u32) -> IndexManifest {
+        IndexManifest {
+            book_id: 1,
+            book_slug: "book".to_string(),
+            zim_uuid: "uuid".to_string(),
+            chunker_version: CURRENT_CHUNKER_VERSION,
+            adapter: ProviderAdapter::OpenAiCompatible,
+            model_id: model.to_string(),
+            dimensions: dims,
+            quantization: VectorQuantization::I8,
+            normalization: NormalizationKind::L2,
+            query_prompt_format: String::new(),
+            doc_prompt_format: String::new(),
+            chunk_count: 1,
+            not_found_threshold: 0.71,
+            created_at: chrono::Utc::now(),
+        }
+    }
+
+    #[test]
+    fn query_provider_falls_back_to_one_matching_the_manifest() {
+        let manifest = manifest_for("embeddinggemma-2:latest", 256);
+        let providers = vec![
+            provider("other", "embeddinggemma-2", 256),
+            provider("match", "embeddinggemma-2:latest", 256),
+        ];
+
+        // No provider recorded on the book (none matched at import time).
+        let picked = select_query_provider(None, &providers, &manifest).expect("match");
+        assert_eq!(picked.id, "match");
+
+        // A recorded provider wins, even when it no longer matches.
+        let picked = select_query_provider(Some("other"), &providers, &manifest).expect("other");
+        assert_eq!(picked.id, "other");
+
+        // A recorded provider that was deleted falls back to a match.
+        let picked = select_query_provider(Some("gone"), &providers, &manifest).expect("match");
+        assert_eq!(picked.id, "match");
+
+        // Nothing matches the model or the dimensions.
+        let only_other = vec![
+            provider("other", "embeddinggemma-2", 256),
+            provider("wide", "embeddinggemma-2:latest", 768),
+        ];
+        assert!(select_query_provider(None, &only_other, &manifest).is_none());
+    }
 
     #[tokio::test]
     async fn wait_for_jobs_to_stop_waits_for_runner_exit() {

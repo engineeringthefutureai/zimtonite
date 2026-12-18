@@ -228,6 +228,7 @@ impl HybridSearchEngine {
         // mismatched configurations always fail loudly instead of falling back.
         let mut any_semantic = false;
         let mut missing_embedder = false;
+        let mut unmatched_model: Option<(String, u32)> = None;
         for handle in books {
             if let (Some(_vecs), Some(manifest)) = (&handle.vectors, &handle.manifest) {
                 any_semantic = true;
@@ -237,6 +238,8 @@ impl HybridSearchEngine {
                     }
                     None => {
                         missing_embedder = true;
+                        unmatched_model
+                            .get_or_insert((manifest.model_id.clone(), manifest.dimensions));
                     }
                 }
             }
@@ -255,11 +258,13 @@ impl HybridSearchEngine {
                 .iter()
                 .all(|h| h.vectors.is_none() || h.embedder.is_none())
         {
-            return Ok((
-                SearchMode::Keyword,
-                Some("embedding provider is not configured".to_string()),
-                HashMap::new(),
-            ));
+            let reason = match unmatched_model {
+                Some((model, dims)) => format!(
+                    "no embedding provider matches this index (model '{model}', {dims} dimensions)"
+                ),
+                None => "embedding provider is not configured".to_string(),
+            };
+            return Ok((SearchMode::Keyword, Some(reason), HashMap::new()));
         }
 
         #[derive(Hash, PartialEq, Eq)]
