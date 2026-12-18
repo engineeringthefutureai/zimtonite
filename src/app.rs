@@ -461,6 +461,13 @@ impl ZimChunkReextractor {
 
 #[async_trait]
 impl ChunkReextractor for ZimChunkReextractor {
+    async fn entry_path(&self, book: &BookRecord, entry_idx: u32) -> Result<Option<String>> {
+        let archive = self.archives.get_or_open(book).await?;
+        Ok(archive
+            .get_dir_entry(entry_idx)?
+            .map(|dir| format!("{}/{}", char::from(dir.namespace), dir.url)))
+    }
+
     async fn reextract(
         &self,
         book: &BookRecord,

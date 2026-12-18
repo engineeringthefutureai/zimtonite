@@ -35,6 +35,12 @@ pub trait ChunkReextractor: Send + Sync {
         book: &BookRecord,
         pointer: &ChunkPointer,
     ) -> Result<ReextractedPassage>;
+
+    /// Returns the namespaced ZIM path (e.g. `C/Portal:Science/Selected_article`) of
+    /// `entry_idx` without decompressing content, or `None` when unknown.
+    async fn entry_path(&self, _book: &BookRecord, _entry_idx: u32) -> Result<Option<String>> {
+        Ok(None)
+    }
 }
 
 /// Live per-book search resources held by the search engine.

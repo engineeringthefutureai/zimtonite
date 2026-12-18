@@ -172,7 +172,14 @@ impl HybridSearchEngine {
             merge_cross_book_by_rank(per_book_lists, self.config.rrf_k)
         };
 
-        let capped = cap_per_article(merged, self.config.max_chunks_per_article, query.k);
+        // Cap per article over a wider window, then drop pages hidden from search
+        // (looked up only for these candidates) and keep the best `k`.
+        let capped = cap_per_article(
+            merged,
+            self.config.max_chunks_per_article,
+            query.k.saturating_mul(2),
+        );
+        let capped = self.drop_hidden_pages(&books, capped, query.k).await?;
 
         let mut debug_hits = Vec::with_capacity(capped.len());
         for cand in capped {
@@ -212,6 +219,40 @@ impl HybridSearchEngine {
             fallback_reason,
             elapsed_ms: started.elapsed().as_millis() as u64,
         })
+    }
+
+    /// Removes candidates on pages hidden from search (see [`is_hidden_from_search`]),
+    /// keeping order, and returns at most `k`.
+    async fn drop_hidden_pages(
+        &self,
+        books: &[SearchBookHandle],
+        candidates: Vec<FusedCandidate>,
+        k: usize,
+    ) -> Result<Vec<FusedCandidate>> {
+        let mut hidden: HashMap<(usize, u32), bool> = HashMap::new();
+        let mut kept = Vec::with_capacity(k.min(candidates.len()));
+        for cand in candidates {
+            if kept.len() >= k {
+                break;
+            }
+            let key = (cand.book_idx, cand.pointer.entry_idx);
+            let is_hidden = match hidden.get(&key) {
+                Some(&known) => known,
+                None => {
+                    let path = self
+                        .reextractor
+                        .entry_path(&books[cand.book_idx].book, cand.pointer.entry_idx)
+                        .await?;
+                    let known = path.as_deref().is_some_and(is_hidden_from_search);
+                    hidden.insert(key, known);
+                    known
+                }
+            };
+            if !is_hidden {
+                kept.push(cand);
+            }
+        }
+        Ok(kept)
     }
 
     async fn prepare_query_embeddings(
@@ -489,6 +530,21 @@ impl SearchService for HybridSearchEngine {
     }
 }
 
+/// Whether a ZIM page is left out of search results although it is indexed.
+///
+/// Portal subpages (`Portal:Science/Selected article/12`) hold excerpts of
+/// featured or selected articles, so they surface as near-duplicates of the
+/// articles themselves. Main portal pages (`Portal:Science`) stay searchable.
+pub fn is_hidden_from_search(zim_path: &str) -> bool {
+    let path = zim_path.trim_start_matches('/');
+    let path = path
+        .strip_prefix("C/")
+        .or_else(|| path.strip_prefix("A/"))
+        .unwrap_or(path);
+    path.strip_prefix("Portal:")
+        .is_some_and(|rest| rest.contains('/'))
+}
+
 /// Computes single-leg Reciprocal Rank Fusion contribution `1 / (k + rank)`.
 pub fn rrf_score(rank_1_based: usize, k: f32) -> f32 {
     1.0 / (k + rank_1_based as f32)
@@ -676,13 +732,22 @@ mod tests {
 
     struct MapReextractor {
         passages: Mutex<HashMap<(u32, u64), ReextractedPassage>>,
+        paths: Mutex<HashMap<(u32, u32), String>>,
     }
 
     impl MapReextractor {
         fn new() -> Arc<Self> {
             Arc::new(Self {
                 passages: Mutex::new(HashMap::new()),
+                paths: Mutex::new(HashMap::new()),
             })
+        }
+
+        fn set_path(&self, book_id: u32, entry_idx: u32, path: &str) {
+            self.paths
+                .lock()
+                .expect("lock")
+                .insert((book_id, entry_idx), path.to_string());
         }
 
         fn insert(&self, book_id: u32, chunk: &ExtractedChunk) {
@@ -722,6 +787,15 @@ mod tests {
                         pointer.chunk_id, book.id
                     ))
                 })
+        }
+
+        async fn entry_path(&self, book: &BookRecord, entry_idx: u32) -> Result<Option<String>> {
+            Ok(self
+                .paths
+                .lock()
+                .expect("lock")
+                .get(&(book.id, entry_idx))
+                .cloned())
         }
     }
 
@@ -903,6 +977,83 @@ mod tests {
         );
         let ids: Vec<u64> = capped.iter().map(|c| c.pointer.chunk_id).collect();
         assert_eq!(ids, vec![1, 2, 4]);
+    }
+
+    #[test]
+    fn portal_subpages_are_hidden_from_search() {
+        assert!(is_hidden_from_search(
+            "C/Portal:Mathematics/Featured_article/2007_25"
+        ));
+        assert!(is_hidden_from_search(
+            "Portal:Science/Featured_biography/21"
+        ));
+        assert!(!is_hidden_from_search("C/Portal:Mathematics"));
+        assert!(!is_hidden_from_search("C/Pythagorean_theorem"));
+        assert!(!is_hidden_from_search("C/AC/DC"));
+        assert!(!is_hidden_from_search("C/Portal_(series)"));
+    }
+
+    #[tokio::test]
+    async fn keyword_search_skips_portal_subpages() {
+        let dir = TempDir::new().expect("temp dir");
+        let tantivy = Arc::new(TantivyBookIndex::create_or_open(dir.path()).expect("tantivy"));
+        let reextractor = MapReextractor::new();
+
+        let excerpt = make_chunk(
+            1,
+            1,
+            10,
+            ChunkKind::Lead,
+            "Portal:Mathematics/Featured article/2007 25",
+            "Introduction",
+            "The Pythagorean theorem relates the sides of a right triangle.",
+        );
+        let portal = make_chunk(
+            1,
+            2,
+            20,
+            ChunkKind::Lead,
+            "Portal:Mathematics",
+            "Introduction",
+            "Mathematics portal: the Pythagorean theorem and more.",
+        );
+        let article = make_chunk(
+            1,
+            3,
+            30,
+            ChunkKind::Lead,
+            "Pythagorean theorem",
+            "Introduction",
+            "The Pythagorean theorem is a relation in Euclidean geometry.",
+        );
+        let mut writer = tantivy.writer(DEFAULT_TANTIVY_HEAP_BYTES).expect("writer");
+        for c in [&excerpt, &portal, &article] {
+            writer.add_chunk(c, &[]).expect("add chunk");
+            reextractor.insert(1, c);
+        }
+        writer.commit().expect("commit");
+        tantivy.reload().expect("reload");
+        reextractor.set_path(1, 10, "C/Portal:Mathematics/Featured_article/2007_25");
+        reextractor.set_path(1, 20, "C/Portal:Mathematics");
+        reextractor.set_path(1, 30, "C/Pythagorean_theorem");
+
+        let catalog = StaticCatalog::new();
+        catalog.add_book(make_book(1, "wiki"), tantivy, None, None, None);
+        let engine = HybridSearchEngine::new(catalog, reextractor, SearchEngineConfig::default());
+        let resp = engine
+            .search(&SearchQuery {
+                query: "Pythagorean theorem".to_string(),
+                book: Some("wiki".to_string()),
+                mode: SearchMode::Keyword,
+                k: 5,
+            })
+            .await
+            .expect("search");
+
+        let titles: Vec<&str> = resp.hits.iter().map(|h| h.title.as_str()).collect();
+        assert!(titles.contains(&"Pythagorean theorem"));
+        assert!(titles.contains(&"Portal:Mathematics"));
+        assert!(!titles.iter().any(|t| t.contains("Featured article")));
     }
 
     #[tokio::test]
