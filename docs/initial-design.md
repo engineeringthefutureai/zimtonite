@@ -207,6 +207,15 @@ Search is judged at the section level on a fixed set of 220 questions, with Kiwi
 
 M0 runs on a small top-articles ZIM, so the reader, chunker, dimensions and provider can be checked in hours and the cloud runs stay cheap. M1 alone already replaces kiwix-serve for reading. The full English Wikipedia index is built in M2, only after the gate passes.
 
+**Future: tip-of-the-tongue search.** Find a work, person or thing from a fuzzy outline in which some details are recalled wrongly, such as "a boy in the northern land with an icicle in his heart" for *The Snow Queen*: in the tale it is a mirror splinter, and the boy is carried north. Niche targets matter most, since an LLM may answer popular ones from memory. Candidate approaches:
+
+- a cross-encoder reranker served over HTTP;
+- combining passage scores per article, so a whole plot can match;
+- article titles in document embeddings at the next re-embed;
+- query reformulation by the calling LLM over MCP. Zimtonite itself stays retrieval only.
+
+To measure them, use a question set of niche articles with deliberately wrong details, scored like the main evaluation.
+
 ## Open questions and risks
 
 - **ZIM reader maturity.** The pure-Rust [zim crate](https://crates.io/crates/zim) (v0.5.0) has to handle current Wikipedia ZIMs: zstd clusters and files of tens of GB. If it falls short, write a small in-house reader (the format is simple) or use libzim bindings. Verify in M0.
