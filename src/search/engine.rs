@@ -29,6 +29,9 @@ pub struct SearchEngineConfig {
     pub max_chunks_per_article: usize,
     /// RRF smoothing constant (`k = 60.0` by default).
     pub rrf_k: f32,
+    /// Weight of the exact title/redirect leg in RRF fusion. Above 1, an exact
+    /// title or redirect match outranks a passage that is only the top BM25 hit.
+    pub title_rrf_weight: f32,
     /// Saturation constant for normalizing raw BM25 into `(0, 1)`: `s / (s + k)`.
     pub bm25_norm_k: f32,
     /// Minimum normalized BM25 score required in keyword-only mode without a title match.
@@ -47,6 +50,7 @@ impl Default for SearchEngineConfig {
             title_top_n: 20,
             max_chunks_per_article: 2,
             rrf_k: RRF_K,
+            title_rrf_weight: 2.0,
             bm25_norm_k: 40.0,
             keyword_not_found_threshold: 0.55,
             hybrid_bm25_rescue_threshold: 0.75,
@@ -452,7 +456,7 @@ impl HybridSearchEngine {
                 .search_title_lead_infobox(query_text, self.config.title_top_n)?;
             for (idx, pointer) in title_hits.into_iter().enumerate() {
                 let rank = idx + 1;
-                let contrib = rrf_score(rank, self.config.rrf_k);
+                let contrib = self.config.title_rrf_weight * rrf_score(rank, self.config.rrf_k);
 
                 candidates
                     .entry(pointer.chunk_id)
@@ -977,6 +981,66 @@ mod tests {
         );
         let ids: Vec<u64> = capped.iter().map(|c| c.pointer.chunk_id).collect();
         assert_eq!(ids, vec![1, 2, 4]);
+    }
+
+    #[tokio::test]
+    async fn exact_title_or_redirect_match_outranks_top_bm25_hit() {
+        let dir = TempDir::new().expect("temp dir");
+        let tantivy = Arc::new(TantivyBookIndex::create_or_open(dir.path()).expect("tantivy"));
+        let reextractor = MapReextractor::new();
+
+        // A page whose title and text say "JFK" a lot, and the article that
+        // "JFK" redirects to, which never uses the abbreviation itself.
+        let airtrain = make_chunk(
+            1,
+            1,
+            10,
+            ChunkKind::Lead,
+            "AirTrain JFK",
+            "Introduction",
+            "AirTrain JFK is a people mover serving JFK airport; JFK terminals and JFK parking.",
+        );
+        let kennedy = make_chunk(
+            1,
+            2,
+            20,
+            ChunkKind::Lead,
+            "John F. Kennedy",
+            "Introduction",
+            "John Fitzgerald Kennedy was the 35th president of the United States.",
+        );
+        let mut writer = tantivy.writer(DEFAULT_TANTIVY_HEAP_BYTES).expect("writer");
+        writer.add_chunk(&airtrain, &[]).expect("add");
+        writer
+            .add_chunk(&kennedy, &["JFK".to_string()])
+            .expect("add");
+        writer.commit().expect("commit");
+        tantivy.reload().expect("reload");
+        reextractor.insert(1, &airtrain);
+        reextractor.insert(1, &kennedy);
+
+        let catalog = StaticCatalog::new();
+        catalog.add_book(make_book(1, "wiki"), tantivy, None, None, None);
+        // In a real corpus the redirect target is far outside the BM25 top-N
+        // (hundreds of pages say "JFK" more often); keep only the top BM25 hit.
+        let config = SearchEngineConfig {
+            bm25_top_n: 1,
+            ..SearchEngineConfig::default()
+        };
+        let engine = HybridSearchEngine::new(catalog, reextractor, config);
+        let resp = engine
+            .search(&SearchQuery {
+                query: "JFK".to_string(),
+                book: Some("wiki".to_string()),
+                mode: SearchMode::Keyword,
+                k: 5,
+            })
+            .await
+            .expect("search");
+
+        assert_eq!(resp.hits[0].title, "John F. Kennedy");
+        assert!(resp.hits[0].title_matched);
+        assert_eq!(resp.hits[1].title, "AirTrain JFK");
     }
 
     #[test]
