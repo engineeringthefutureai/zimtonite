@@ -1569,6 +1569,29 @@ a:hover {
   flex: 1;
 }
 
+/* Multi-line alert body: lines stack top to bottom instead of side by side. */
+.alert-content.stack-sm {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0;
+}
+
+.alert-content .icon {
+  flex-shrink: 0;
+}
+
+.alert-content.stack-sm .cluster {
+  flex-wrap: nowrap;
+  align-items: flex-start;
+}
+
+/* Long URLs and error messages wrap inside the alert. */
+.alert-content p,
+.alert-content li {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .alert-info {
   border-color: var(--rule);
   background-color: var(--surface);
