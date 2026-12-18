@@ -228,11 +228,13 @@ async fn reader_search<B: LibraryBackend>(
     let search_response = if raw_query.is_empty() {
         None
     } else {
+        // The page shows one card per article, and the engine may return two
+        // passages of the same article, so fetch twice as many passages.
         let query = SearchQuery {
             query: raw_query.clone(),
             book: book_filter.clone(),
             mode: requested_mode,
-            k,
+            k: k * PASSAGES_PER_ARTICLE_FETCH,
         };
         match backend.search(&query).await {
             Ok(resp) => Some(resp),
@@ -250,13 +252,17 @@ async fn reader_search<B: LibraryBackend>(
         None
     };
 
+    let results = search_response.as_ref().map(|response| SearchResults {
+        response,
+        groups: group_hits_by_article(&response.hits, k),
+    });
     let region = render_search_region(
         &raw_query,
         book_filter.as_deref(),
         requested_mode,
         &books,
         &book_titles,
-        search_response.as_ref(),
+        results.as_ref(),
         infobox.as_ref(),
     );
 
@@ -302,9 +308,11 @@ fn render_search_region(
     requested_mode: SearchMode,
     books: &[BookRecord],
     book_titles: &HashMap<&str, &str>,
-    response: Option<&SearchResponse>,
+    results: Option<&SearchResults<'_>>,
     infobox: Option<&ArticleInfobox>,
 ) -> Html {
+    let response = results.map(|r| r.response);
+    let groups: &[ArticleGroup<'_>] = results.map(|r| r.groups.as_slice()).unwrap_or_default();
     let active_mode = response.map(|r| r.mode_used).unwrap_or(requested_mode);
     let q_enc = urlencoding::encode(raw_query);
     let book_enc = book_filter.map(urlencoding::encode);
@@ -389,8 +397,8 @@ fn render_search_region(
 
                 @if let Some(resp) = response {
                     span class="type-mono-sm text-muted tabular-nums" {
-                        (resp.hits.len())
-                        @if resp.hits.len() == 1 { " result" } @else { " results" }
+                        (groups.len())
+                        @if groups.len() == 1 { " result" } @else { " results" }
                         " · "
                         (resp.elapsed_ms)
                         " ms"
@@ -430,8 +438,8 @@ fn render_search_region(
                 } @else {
                     div class="search-layout" {
                         div class="results-list" {
-                            @for hit in &resp.hits {
-                                (render_search_hit(hit, raw_query, book_titles))
+                            @for group in groups {
+                                (render_search_hit(group.primary, &group.more, raw_query, book_titles))
                             }
                         }
 
@@ -454,7 +462,60 @@ fn render_search_region(
     }
 }
 
-fn render_search_hit(hit: &SearchHit, query: &str, book_titles: &HashMap<&str, &str>) -> Html {
+/// Passages fetched per article shown, matching the engine's per-article cap.
+const PASSAGES_PER_ARTICLE_FETCH: usize = 2;
+
+/// A search response together with its passages grouped into article cards.
+struct SearchResults<'a> {
+    response: &'a SearchResponse,
+    groups: Vec<ArticleGroup<'a>>,
+}
+
+/// One search-page card: an article's best passage and its other matching passages.
+struct ArticleGroup<'a> {
+    primary: &'a SearchHit,
+    more: Vec<&'a SearchHit>,
+}
+
+/// Groups ranked passages into one entry per article (same book and article
+/// path), in order of each article's best passage, keeping at most
+/// `max_articles` articles.
+fn group_hits_by_article(hits: &[SearchHit], max_articles: usize) -> Vec<ArticleGroup<'_>> {
+    let mut groups: Vec<ArticleGroup<'_>> = Vec::new();
+    let mut by_article: HashMap<(&str, &str), usize> = HashMap::new();
+    for hit in hits {
+        let path = hit.url.split('#').next().unwrap_or(&hit.url);
+        let key = (hit.book_slug.as_str(), path);
+        if let Some(&idx) = by_article.get(&key) {
+            groups[idx].more.push(hit);
+        } else if groups.len() < max_articles {
+            by_article.insert(key, groups.len());
+            groups.push(ArticleGroup {
+                primary: hit,
+                more: Vec::new(),
+            });
+        }
+    }
+    groups
+}
+
+/// Short label for a secondary passage: its section path without the article title.
+fn section_label(hit: &SearchHit) -> String {
+    if hit.breadcrumb.len() > 1 {
+        hit.breadcrumb[1..].join(" › ")
+    } else if !hit.section.is_empty() {
+        hit.section.clone()
+    } else {
+        hit.title.clone()
+    }
+}
+
+fn render_search_hit(
+    hit: &SearchHit,
+    more: &[&SearchHit],
+    query: &str,
+    book_titles: &HashMap<&str, &str>,
+) -> Html {
     let book_label = book_titles
         .get(hit.book_slug.as_str())
         .copied()
@@ -476,6 +537,15 @@ fn render_search_hit(hit: &SearchHit, query: &str, book_titles: &HashMap<&str, &
             }
             p class="result-snippet" {
                 (render_highlighted_snippet(&hit.snippet, query))
+            }
+            @if !more.is_empty() {
+                p class="result-more" {
+                    span class="text-muted" { "Also in this article: " }
+                    @for (idx, other) in more.iter().enumerate() {
+                        @if idx > 0 { " · " }
+                        a href=(&other.url) { (section_label(other)) }
+                    }
+                }
             }
         }
     }
@@ -746,6 +816,74 @@ mod tests {
         assert!(html.contains("Airship › History › Metal-clad airships"));
         assert!(html.contains("/content/wikipedia_en/A/Airship#Metal-clad_airships"));
         assert!(html.contains("<mark>airship</mark>"));
+    }
+
+    #[tokio::test]
+    async fn groups_passages_of_one_article_into_one_result() {
+        let mut second = sample_hit();
+        second.chunk_id = 11;
+        second.section = "Rigid airships".to_string();
+        second.breadcrumb = vec![
+            "Airship".to_string(),
+            "History".to_string(),
+            "Rigid airships".to_string(),
+        ];
+        second.url = "/content/wikipedia_en/A/Airship#Rigid_airships".to_string();
+        let mut other = sample_hit();
+        other.chunk_id = 20;
+        other.title = "Zeppelin".to_string();
+        other.breadcrumb = vec!["Zeppelin".to_string()];
+        other.url = "/content/wikipedia_en/A/Zeppelin".to_string();
+
+        let app = router(Arc::new(MockReaderBackend::sample(
+            None,
+            vec![sample_hit(), other, second],
+        )));
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/search?q=airship&mode=hybrid")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .expect("bytes");
+        let html = std::str::from_utf8(&body).expect("utf8");
+
+        assert_eq!(html.matches(r#"class="result-item""#).count(), 2);
+        assert!(html.contains("2 results"));
+        assert!(html.contains("Also in this article: "));
+        assert!(html.contains(
+            r#"<a href="/content/wikipedia_en/A/Airship#Rigid_airships">History › Rigid airships</a>"#
+        ));
+        let airship = html.find(">Airship</a>").expect("airship card");
+        let zeppelin = html.find(">Zeppelin</a>").expect("zeppelin card");
+        assert!(airship < zeppelin, "cards keep the best passage's order");
+    }
+
+    #[test]
+    fn grouping_keeps_at_most_the_requested_number_of_articles() {
+        let mut hits = Vec::new();
+        for i in 0..5 {
+            let mut h = sample_hit();
+            h.chunk_id = i;
+            h.url = format!("/content/wikipedia_en/A/Article_{i}#s");
+            hits.push(h);
+        }
+        let mut late_second = sample_hit();
+        late_second.url = "/content/wikipedia_en/A/Article_0#other".to_string();
+        hits.push(late_second);
+
+        let groups = group_hits_by_article(&hits, 3);
+        assert_eq!(groups.len(), 3);
+        assert_eq!(
+            groups[0].more.len(),
+            1,
+            "a later passage still joins its article"
+        );
     }
 
     #[tokio::test]

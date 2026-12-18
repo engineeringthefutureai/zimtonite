@@ -1865,6 +1865,16 @@ a:hover {
   text-wrap: pretty;
 }
 
+.result-more {
+  margin-top: var(--gutter-xs);
+  font-size: 13px;
+  line-height: 18px;
+}
+
+.result-more a {
+  color: var(--link);
+}
+
 .result-snippet mark,
 .snippet-highlight {
   background-color: var(--accent-soft);
