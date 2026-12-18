@@ -125,13 +125,26 @@ pub struct IndexArgs {
     pub max_batch_tokens: Option<usize>,
 
     /// Optional bearer API key override for Stage 3 batch embedding endpoints.
+    ///
+    /// A key given here shows up in process listings and `docker inspect`;
+    /// prefer `--batch-api-key-file`.
     #[arg(
         long = "batch-api-key",
         env = "ZIMTONITE_EMBED_BATCH_API_KEY",
         hide_env_values = true,
-        value_name = "KEY"
+        value_name = "KEY",
+        conflicts_with = "batch_api_key_file"
     )]
     pub batch_api_key: Option<String>,
+
+    /// File holding the bearer API key for Stage 3 batch embedding endpoints
+    /// (e.g. a mounted Docker or Kubernetes secret). Surrounding whitespace is ignored.
+    #[arg(
+        long = "batch-api-key-file",
+        env = "ZIMTONITE_EMBED_BATCH_API_KEY_FILE",
+        value_name = "PATH"
+    )]
+    pub batch_api_key_file: Option<PathBuf>,
 
     /// Optional model ID override for Stage 3 batch embedding endpoints (e.g. 'google/embeddinggemma-2').
     #[arg(

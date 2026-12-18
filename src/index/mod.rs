@@ -52,7 +52,7 @@ use tokio::sync::broadcast;
 
 use crate::app::{AppRuntime, BatchProviderOverrides};
 use crate::config::{Config, ExportArgs, ImportArgs, IndexArgs};
-use crate::error::Result;
+use crate::error::{Result, ZimtoniteError};
 use crate::types::{JobMode, JobProgressEvent, JobRecord, JobStage, JobStatus};
 
 /// Formats an integer with ASCII comma thousands separators for CLI output.
@@ -190,6 +190,31 @@ fn spawn_cli_progress_reporter(
 }
 
 /// Executes (or resumes) the durable 5-stage indexing pipeline for a book.
+/// Returns the batch endpoint API key from `--batch-api-key` or the file named by
+/// `--batch-api-key-file` (trimmed). An unreadable or empty key file is an error.
+fn resolve_batch_api_key(args: &IndexArgs) -> Result<Option<String>> {
+    if let Some(key) = &args.batch_api_key {
+        return Ok(Some(key.clone()));
+    }
+    let Some(path) = &args.batch_api_key_file else {
+        return Ok(None);
+    };
+    let raw = std::fs::read_to_string(path).map_err(|err| {
+        ZimtoniteError::Config(format!(
+            "cannot read batch API key file '{}': {err}",
+            path.display()
+        ))
+    })?;
+    let key = raw.trim();
+    if key.is_empty() {
+        return Err(ZimtoniteError::Config(format!(
+            "batch API key file '{}' is empty",
+            path.display()
+        )));
+    }
+    Ok(Some(key.to_string()))
+}
+
 pub async fn run_index_job(config: &Config, args: &IndexArgs) -> Result<JobRecord> {
     eprintln!(
         "opening library and scanning ZIM archives in {} ...",
@@ -236,7 +261,7 @@ pub async fn run_index_job(config: &Config, args: &IndexArgs) -> Result<JobRecor
 
     let overrides = BatchProviderOverrides {
         batch_urls: args.batch_urls.clone(),
-        api_key: args.batch_api_key.clone(),
+        api_key: resolve_batch_api_key(args)?,
         model: args.batch_model.clone(),
     };
 
@@ -293,8 +318,65 @@ mod tests {
     use chrono::Utc;
     use uuid::Uuid;
 
-    use super::{format_cli_count, format_cli_duration, format_cli_progress_line};
+    use clap::Parser;
+
+    use super::{
+        format_cli_count, format_cli_duration, format_cli_progress_line, resolve_batch_api_key,
+    };
+    use crate::config::{Cli, Command, IndexArgs};
     use crate::types::{JobMode, JobProgressEvent, JobStage, JobStatus};
+
+    fn index_args(extra: &[&str]) -> IndexArgs {
+        let mut argv = vec!["zimtonite", "index", "wiki_en"];
+        argv.extend_from_slice(extra);
+        match Cli::try_parse_from(argv).expect("index cli parses").command {
+            Command::Index(args) => args,
+            other => panic!("expected index subcommand, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn batch_api_key_is_read_from_a_file() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let key_file = dir.path().join("key");
+        std::fs::write(&key_file, "  file-secret\n").expect("write key");
+        let path = key_file.to_str().expect("utf8 path");
+
+        let args = index_args(&["--batch-api-key-file", path]);
+        assert_eq!(
+            resolve_batch_api_key(&args).expect("key").as_deref(),
+            Some("file-secret")
+        );
+
+        let args = index_args(&["--batch-api-key", "inline"]);
+        assert_eq!(
+            resolve_batch_api_key(&args).expect("key").as_deref(),
+            Some("inline")
+        );
+        assert!(resolve_batch_api_key(&index_args(&[]))
+            .expect("no key")
+            .is_none());
+
+        std::fs::write(&key_file, " \n").expect("write empty key");
+        let err = resolve_batch_api_key(&index_args(&["--batch-api-key-file", path]))
+            .expect_err("empty key file");
+        assert!(err.to_string().contains("is empty"));
+
+        let missing = dir.path().join("missing");
+        let missing = missing.to_str().expect("utf8 path");
+        assert!(resolve_batch_api_key(&index_args(&["--batch-api-key-file", missing])).is_err());
+
+        assert!(Cli::try_parse_from([
+            "zimtonite",
+            "index",
+            "wiki_en",
+            "--batch-api-key",
+            "inline",
+            "--batch-api-key-file",
+            path,
+        ])
+        .is_err());
+    }
 
     #[test]
     fn cli_progress_formatter_renders_stage_rate_eta_and_status() {
