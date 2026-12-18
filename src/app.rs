@@ -932,12 +932,23 @@ impl AppRuntime {
         .map_err(|err| ZimtoniteError::Internal(format!("bundle import task panicked: {err}")))??;
 
         let matched_provider = if let Some(ref manifest) = report.manifest {
-            self.db
+            let matching = self
+                .db
                 .list_providers()?
                 .into_iter()
                 .find(|p| provider_matches_manifest(p, manifest))
-                .map(|p| p.id)
-                .or_else(|| book.provider_id.clone())
+                .map(|p| p.id);
+            if matching.is_none() {
+                tracing::warn!(
+                    book = %book.slug,
+                    model = %manifest.model_id,
+                    dimensions = manifest.dimensions,
+                    "no embedding provider matches the imported index; semantic search falls \
+                     back to keyword search until a provider with this model and these \
+                     dimensions is added"
+                );
+            }
+            matching.or_else(|| book.provider_id.clone())
         } else {
             book.provider_id.clone()
         };
