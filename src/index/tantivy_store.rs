@@ -6,8 +6,10 @@
 
 use std::path::Path;
 
+use std::ops::Bound;
 use tantivy::collector::TopDocs;
-use tantivy::query::{BooleanQuery, Occur, Query, QueryParser, TermQuery};
+
+use tantivy::query::{BooleanQuery, Occur, Query, QueryParser, RangeQuery, TermQuery};
 use tantivy::schema::{
     Field, IndexRecordOption, NumericOptions, Schema, TantivyDocument, Term, TextFieldIndexing,
     TextOptions, Value, FAST, INDEXED, STORED, STRING,
@@ -275,11 +277,41 @@ impl TantivyBookIndex {
             return Ok(Vec::new());
         }
 
-        let searcher = self.reader.searcher();
         let title_term = Term::from_field_text(self.fields.title_exact, &normalized);
         let title_query: Box<dyn Query> =
             Box::new(TermQuery::new(title_term, IndexRecordOption::Basic));
+        self.lead_infobox_pointers(title_query, limit)
+    }
 
+    /// Finds titles that are the query plus a parenthesised qualifier, the
+    /// Wikipedia disambiguation style ("Go" finds "Go (game)" and "Go (verb)"),
+    /// and returns their `Lead` and `Infobox` pointers. Exact matches are not included.
+    pub fn search_title_qualified_lead_infobox(
+        &self,
+        query_text: &str,
+        limit: usize,
+    ) -> Result<Vec<ChunkPointer>> {
+        let normalized = normalize_title_key(query_text);
+        if normalized.is_empty() || normalized.ends_with(')') || limit == 0 {
+            return Ok(Vec::new());
+        }
+        // Every key that starts with "<title> (" sorts before "<title> )".
+        let lower = Term::from_field_text(self.fields.title_exact, &format!("{normalized} ("));
+        let upper = Term::from_field_text(self.fields.title_exact, &format!("{normalized} )"));
+        let title_query: Box<dyn Query> = Box::new(RangeQuery::new(
+            Bound::Included(lower),
+            Bound::Excluded(upper),
+        ));
+        self.lead_infobox_pointers(title_query, limit)
+    }
+
+    /// Runs `title_query` restricted to `Lead`/`Infobox` chunks, ordered lead first.
+    fn lead_infobox_pointers(
+        &self,
+        title_query: Box<dyn Query>,
+        limit: usize,
+    ) -> Result<Vec<ChunkPointer>> {
+        let searcher = self.reader.searcher();
         let lead_term = Term::from_field_text(self.fields.kind, ChunkKind::Lead.as_str());
         let infobox_term = Term::from_field_text(self.fields.kind, ChunkKind::Infobox.as_str());
         let kind_query: Box<dyn Query> = Box::new(BooleanQuery::new(vec![
@@ -543,6 +575,47 @@ mod tests {
     }
 
     #[test]
+    fn qualified_titles_match_the_bare_query() {
+        let dir = TempDir::new().expect("temp dir");
+        let index = TantivyBookIndex::create_or_open(dir.path()).expect("create index");
+        let mut writer = index.writer(DEFAULT_TANTIVY_HEAP_BYTES).expect("writer");
+        for (id, title) in [
+            (1, "Go"),
+            (2, "Go (game)"),
+            (3, "Go (programming language)"),
+            (4, "Gopher"),
+            (5, "Go Go Go"),
+            (6, "Go(game)"),
+        ] {
+            let mut chunk = sample_chunk(id, id as u32, ChunkKind::Lead, "text");
+            chunk.title = title.to_string();
+            writer.add_chunk(&chunk, &[]).expect("add chunk");
+        }
+        // Sections of a qualified article are not title matches.
+        let mut section = sample_chunk(7, 2, ChunkKind::Section, "rules");
+        section.title = "Go (game)".to_string();
+        writer.add_chunk(&section, &[]).expect("add chunk");
+        writer.commit().expect("commit");
+        index.reload().expect("reload");
+
+        let ids = |hits: Vec<ChunkPointer>| hits.iter().map(|p| p.chunk_id).collect::<Vec<_>>();
+        assert_eq!(
+            ids(index
+                .search_title_qualified_lead_infobox("GO", 10)
+                .expect("q")),
+            vec![2, 3]
+        );
+        assert_eq!(
+            ids(index.search_title_lead_infobox("go", 10).expect("exact")),
+            vec![1]
+        );
+        assert!(index
+            .search_title_qualified_lead_infobox("go (game)", 10)
+            .expect("q")
+            .is_empty());
+    }
+
+    #[test]
     fn new_indexes_match_english_word_forms() {
         let dir = TempDir::new().expect("temp dir");
         let index = TantivyBookIndex::create_or_open(dir.path()).expect("create index");
@@ -611,6 +684,14 @@ mod tests {
         assert_eq!(index.search_bm25("theorem", 10).expect("bm25").len(), 1);
         // Without stemming, other word forms do not match.
         assert!(index.search_bm25("theorems", 10).expect("bm25").is_empty());
+        // Query-time title lookups work on old indexes too.
+        assert_eq!(
+            index
+                .search_title_lead_infobox("zeppelin", 10)
+                .expect("title")
+                .len(),
+            0
+        );
         let readonly = TantivyBookIndex::open_readonly(dir.path()).expect("readonly");
         assert_eq!(
             readonly.search_bm25("triangles", 10).expect("bm25").len(),

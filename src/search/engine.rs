@@ -32,6 +32,9 @@ pub struct SearchEngineConfig {
     /// Weight of the exact title/redirect leg in RRF fusion. Above 1, an exact
     /// title or redirect match outranks a passage that is only the top BM25 hit.
     pub title_rrf_weight: f32,
+    /// Weight of titles that are the query plus a disambiguation qualifier
+    /// ("Go" -> "Go (game)"). They rank after exact title matches.
+    pub qualified_title_rrf_weight: f32,
     /// Saturation constant for normalizing raw BM25 into `(0, 1)`: `s / (s + k)`.
     pub bm25_norm_k: f32,
     /// Minimum normalized BM25 score required in keyword-only mode without a title match.
@@ -51,6 +54,7 @@ impl Default for SearchEngineConfig {
             max_chunks_per_article: 2,
             rrf_k: RRF_K,
             title_rrf_weight: 2.0,
+            qualified_title_rrf_weight: 1.0,
             bm25_norm_k: 40.0,
             keyword_not_found_threshold: 0.55,
             hybrid_bm25_rescue_threshold: 0.75,
@@ -451,12 +455,25 @@ impl HybridSearchEngine {
             }
 
             // 3. Title / redirect leg (lead + infobox chunks)
-            let title_hits = handle
+            let exact_hits = handle
                 .tantivy
                 .search_title_lead_infobox(query_text, self.config.title_top_n)?;
-            for (idx, pointer) in title_hits.into_iter().enumerate() {
+            let qualified_hits = handle
+                .tantivy
+                .search_title_qualified_lead_infobox(query_text, self.config.title_top_n)?;
+            let exact_count = exact_hits.len();
+            let title_hits = exact_hits
+                .into_iter()
+                .chain(qualified_hits)
+                .take(self.config.title_top_n);
+            for (idx, pointer) in title_hits.enumerate() {
                 let rank = idx + 1;
-                let contrib = self.config.title_rrf_weight * rrf_score(rank, self.config.rrf_k);
+                let weight = if idx < exact_count {
+                    self.config.title_rrf_weight
+                } else {
+                    self.config.qualified_title_rrf_weight
+                };
+                let contrib = weight * rrf_score(rank, self.config.rrf_k);
 
                 candidates
                     .entry(pointer.chunk_id)
@@ -1041,6 +1058,85 @@ mod tests {
         assert_eq!(resp.hits[0].title, "John F. Kennedy");
         assert!(resp.hits[0].title_matched);
         assert_eq!(resp.hits[1].title, "AirTrain JFK");
+    }
+
+    #[tokio::test]
+    async fn bare_query_finds_disambiguated_titles_after_exact_ones() {
+        let dir = TempDir::new().expect("temp dir");
+        let tantivy = Arc::new(TantivyBookIndex::create_or_open(dir.path()).expect("tantivy"));
+        let reextractor = MapReextractor::new();
+        let chunks = [
+            make_chunk(
+                1,
+                1,
+                10,
+                ChunkKind::Lead,
+                "Mercury",
+                "Introduction",
+                "Mercury may refer to several things.",
+            ),
+            make_chunk(
+                1,
+                2,
+                20,
+                ChunkKind::Lead,
+                "Mercury (planet)",
+                "Introduction",
+                "The smallest planet, closest to the Sun.",
+            ),
+            make_chunk(
+                1,
+                3,
+                30,
+                ChunkKind::Lead,
+                "Mercury (element)",
+                "Introduction",
+                "A chemical element, a liquid metal.",
+            ),
+            make_chunk(
+                1,
+                4,
+                40,
+                ChunkKind::Lead,
+                "Freddie Mercury",
+                "Introduction",
+                "Freddie Mercury sang Mercury songs; Mercury Mercury.",
+            ),
+        ];
+        let mut writer = tantivy.writer(DEFAULT_TANTIVY_HEAP_BYTES).expect("writer");
+        for c in &chunks {
+            writer.add_chunk(c, &[]).expect("add");
+            reextractor.insert(1, c);
+        }
+        writer.commit().expect("commit");
+        tantivy.reload().expect("reload");
+
+        let catalog = StaticCatalog::new();
+        catalog.add_book(make_book(1, "wiki"), tantivy, None, None, None);
+        let config = SearchEngineConfig {
+            bm25_top_n: 1,
+            ..SearchEngineConfig::default()
+        };
+        let engine = HybridSearchEngine::new(catalog, reextractor, config);
+        let resp = engine
+            .search(&SearchQuery {
+                query: "mercury".to_string(),
+                book: Some("wiki".to_string()),
+                mode: SearchMode::Keyword,
+                k: 5,
+            })
+            .await
+            .expect("search");
+
+        let titles: Vec<&str> = resp.hits.iter().map(|h| h.title.as_str()).collect();
+        assert_eq!(titles[0], "Mercury");
+        assert!(titles.contains(&"Mercury (planet)"), "{titles:?}");
+        assert!(titles.contains(&"Mercury (element)"), "{titles:?}");
+        assert!(resp
+            .hits
+            .iter()
+            .filter(|h| h.title.starts_with("Mercury ("))
+            .all(|h| h.title_matched));
     }
 
     #[test]
