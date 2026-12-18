@@ -579,58 +579,82 @@ fn render_infobox_card(box_data: &ArticleInfobox) -> Html {
     }
 }
 
-/// Highlights query terms in `snippet` using `<mark>` while letting Maud HTML-escape all text.
-pub fn render_highlighted_snippet(snippet: &str, query: &str) -> Html {
-    let terms: Vec<String> = query
-        .split_whitespace()
-        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
-        .filter(|w| w.len() >= 2)
-        .map(|w| w.to_ascii_lowercase())
-        .collect();
+/// Common English words that are not highlighted unless the query has nothing else.
+const HIGHLIGHT_STOP_WORDS: &[&str] = &[
+    "a", "an", "and", "are", "as", "at", "be", "by", "did", "do", "does", "for", "from", "how",
+    "in", "is", "it", "of", "on", "or", "that", "the", "this", "to", "was", "were", "what", "when",
+    "where", "which", "who", "why", "with",
+];
 
+/// Splits `text` into `(start, end)` byte ranges of alphanumeric words.
+fn word_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut start: Option<usize> = None;
+    for (idx, ch) in text.char_indices() {
+        match (ch.is_alphanumeric(), start) {
+            (true, None) => start = Some(idx),
+            (false, Some(s)) => {
+                spans.push((s, idx));
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(s) = start {
+        spans.push((s, text.len()));
+    }
+    spans
+}
+
+/// Lowercased query words to highlight: whole words of at least two characters,
+/// without stop words unless the query consists only of stop words.
+fn highlight_terms(query: &str) -> Vec<String> {
+    let words: Vec<String> = word_spans(query)
+        .into_iter()
+        .map(|(s, e)| query[s..e].to_lowercase())
+        .filter(|w| w.chars().count() >= 2)
+        .collect();
+    let content: Vec<String> = words
+        .iter()
+        .filter(|w| !HIGHLIGHT_STOP_WORDS.contains(&w.as_str()))
+        .cloned()
+        .collect();
+    if content.is_empty() {
+        words
+    } else {
+        content
+    }
+}
+
+/// Whether a snippet word matches a query term: the same word, or its plain plural.
+fn word_matches_term(word: &str, term: &str) -> bool {
+    word == term
+        || word
+            .strip_prefix(term)
+            .is_some_and(|rest| rest == "s" || rest == "es")
+}
+
+/// Highlights query terms in `snippet` using `<mark>` while letting Maud HTML-escape all text.
+///
+/// Only whole words are marked (case-insensitive), so "is" never marks the
+/// middle of "English".
+pub fn render_highlighted_snippet(snippet: &str, query: &str) -> Html {
+    let terms = highlight_terms(query);
     if terms.is_empty() {
         return html! { (snippet) };
     }
 
-    let lower = snippet.to_ascii_lowercase();
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
-
-    for term in &terms {
-        let mut start = 0;
-        while let Some(rel) = lower[start..].find(term.as_str()) {
-            let abs_start = start + rel;
-            let abs_end = abs_start + term.len();
-            if snippet.is_char_boundary(abs_start) && snippet.is_char_boundary(abs_end) {
-                ranges.push((abs_start, abs_end));
-            }
-            start = abs_end;
-        }
-    }
-
-    if ranges.is_empty() {
-        return html! { (snippet) };
-    }
-
-    ranges.sort_by_key(|&(s, _)| s);
-    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (s, e) in ranges {
-        if let Some((_, prev_e)) = merged.last_mut() {
-            if s <= *prev_e {
-                *prev_e = (*prev_e).max(e);
-                continue;
-            }
-        }
-        merged.push((s, e));
-    }
-
     let mut segments: Vec<(&str, bool)> = Vec::new();
     let mut cursor = 0;
-    for (s, e) in merged {
-        if cursor < s {
-            segments.push((&snippet[cursor..s], false));
+    for (s, e) in word_spans(snippet) {
+        let word = snippet[s..e].to_lowercase();
+        if terms.iter().any(|t| word_matches_term(&word, t)) {
+            if cursor < s {
+                segments.push((&snippet[cursor..s], false));
+            }
+            segments.push((&snippet[s..e], true));
+            cursor = e;
         }
-        segments.push((&snippet[s..e], true));
-        cursor = e;
     }
     if cursor < snippet.len() {
         segments.push((&snippet[cursor..], false));
@@ -816,6 +840,42 @@ mod tests {
         assert!(html.contains("Airship › History › Metal-clad airships"));
         assert!(html.contains("/content/wikipedia_en/A/Airship#Metal-clad_airships"));
         assert!(html.contains("<mark>airship</mark>"));
+    }
+
+    fn highlighted(snippet: &str, query: &str) -> String {
+        render_highlighted_snippet(snippet, query).into_string()
+    }
+
+    #[test]
+    fn highlights_whole_words_only() {
+        let html = highlighted(
+            "Euclidean geometry is a mathematical system; his Elements. English publisher.",
+            "what is the basis of geometry",
+        );
+        assert_eq!(html.matches("<mark>").count(), 1, "{html}");
+        assert!(html.contains("<mark>geometry</mark>"));
+        assert!(html.contains("mathematical system"));
+        assert!(html.contains("English publisher"));
+    }
+
+    #[test]
+    fn highlights_case_insensitive_plurals_and_stop_word_only_queries() {
+        let html = highlighted(
+            "Theorems and the Pythagorean theorem.",
+            "pythagorean THEOREM",
+        );
+        assert!(html.contains("<mark>Theorems</mark>"));
+        assert!(html.contains("<mark>Pythagorean</mark>"));
+        assert!(html.contains("<mark>theorem</mark>"));
+
+        // A title made only of stop words is still highlighted.
+        let html = highlighted("The Who is an English rock band.", "The Who");
+        assert!(html.contains("<mark>The</mark>"));
+        assert!(html.contains("<mark>Who</mark>"));
+
+        // Text is still escaped.
+        let html = highlighted("<b>Café</b> au lait", "café");
+        assert!(html.contains("&lt;b&gt;<mark>Café</mark>&lt;/b&gt;"));
     }
 
     #[tokio::test]
