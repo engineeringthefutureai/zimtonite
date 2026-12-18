@@ -9,13 +9,27 @@ use std::path::Path;
 use tantivy::collector::TopDocs;
 use tantivy::query::{BooleanQuery, Occur, Query, QueryParser, TermQuery};
 use tantivy::schema::{
-    Field, IndexRecordOption, NumericOptions, Schema, TantivyDocument, Term, Value, FAST, INDEXED,
-    STORED, STRING, TEXT,
+    Field, IndexRecordOption, NumericOptions, Schema, TantivyDocument, Term, TextFieldIndexing,
+    TextOptions, Value, FAST, INDEXED, STORED, STRING,
 };
 use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy};
 
 use crate::error::{Result, ZimtoniteError};
 use crate::types::{ChunkKind, ChunkPointer, ExtractedChunk};
+
+/// Tokenizer for BM25 text fields of new indexes: Tantivy's built-in English
+/// stemmer, so "theorems" matches "theorem". Indexes built before it record the
+/// `default` tokenizer in their schema and keep using it at query time.
+pub const TEXT_TOKENIZER: &str = "en_stem";
+
+/// Indexed-only (never stored) text options with positions, tokenized with [`TEXT_TOKENIZER`].
+fn indexed_text_options() -> TextOptions {
+    TextOptions::default().set_indexing_options(
+        TextFieldIndexing::default()
+            .set_tokenizer(TEXT_TOKENIZER)
+            .set_index_option(IndexRecordOption::WithFreqsAndPositions),
+    )
+}
 
 /// Default Tantivy writer heap size (128 MiB).
 pub const DEFAULT_TANTIVY_HEAP_BYTES: usize = 128 * 1024 * 1024;
@@ -69,10 +83,10 @@ impl TantivyFields {
 
         // Indexed-only text fields: never marked STORED so no article or chunk
         // text is ever persisted in Tantivy's document store.
-        let body = builder.add_text_field("body", TEXT);
-        let title = builder.add_text_field("title", TEXT);
-        let section = builder.add_text_field("section", TEXT);
-        let aliases = builder.add_text_field("aliases", TEXT);
+        let body = builder.add_text_field("body", indexed_text_options());
+        let title = builder.add_text_field("title", indexed_text_options());
+        let section = builder.add_text_field("section", indexed_text_options());
+        let aliases = builder.add_text_field("aliases", indexed_text_options());
         let title_exact = builder.add_text_field("title_exact", STRING);
 
         let chunk_id = builder.add_u64_field("chunk_id", INDEXED | STORED | FAST);
@@ -526,5 +540,81 @@ mod tests {
             .search_title_lead_infobox("rigid airship", 10)
             .expect("title search");
         assert_eq!(title_hits, vec![chunk.pointer]);
+    }
+
+    #[test]
+    fn new_indexes_match_english_word_forms() {
+        let dir = TempDir::new().expect("temp dir");
+        let index = TantivyBookIndex::create_or_open(dir.path()).expect("create index");
+        let schema = index.schema();
+        for f in [
+            index.fields().body,
+            index.fields().title,
+            index.fields().section,
+            index.fields().aliases,
+        ] {
+            let tokenizer = match schema.get_field_entry(f).field_type() {
+                tantivy::schema::FieldType::Str(opts) => opts
+                    .get_indexing_options()
+                    .map(|i| i.tokenizer().to_string()),
+                _ => None,
+            };
+            assert_eq!(tokenizer.as_deref(), Some(TEXT_TOKENIZER));
+        }
+
+        let chunk = sample_chunk(
+            1,
+            3,
+            ChunkKind::Section,
+            "Pythagoras proved the theorem about right triangles.",
+        );
+        let mut writer = index.writer(DEFAULT_TANTIVY_HEAP_BYTES).expect("writer");
+        writer.add_chunk(&chunk, &[]).expect("add chunk");
+        writer.commit().expect("commit");
+        index.reload().expect("reload");
+
+        for query in ["theorems", "proving triangle", "Triangles"] {
+            let hits = index.search_bm25(query, 10).expect("bm25");
+            assert_eq!(hits.len(), 1, "query {query:?}");
+        }
+    }
+
+    #[test]
+    fn indexes_built_without_stemming_still_open_and_search() {
+        let dir = TempDir::new().expect("temp dir");
+        // The schema written by indexes built before stemming: `TEXT` uses the
+        // `default` tokenizer.
+        let mut builder = Schema::builder();
+        for name in ["body", "title", "section", "aliases"] {
+            builder.add_text_field(name, tantivy::schema::TEXT);
+        }
+        builder.add_text_field("title_exact", STRING);
+        builder.add_u64_field("chunk_id", INDEXED | STORED | FAST);
+        builder.add_u64_field("book_id", STORED | FAST);
+        builder.add_u64_field("entry_idx", INDEXED | STORED | FAST);
+        let stored_u64 = NumericOptions::default().set_stored();
+        for name in ["section_ord", "para_start", "para_end"] {
+            builder.add_u64_field(name, stored_u64.clone());
+        }
+        builder.add_text_field("kind", STRING | STORED);
+        builder.add_u64_field("tokens", stored_u64.clone());
+        builder.add_u64_field("text_hash", stored_u64);
+        Index::create_in_dir(dir.path(), builder.build()).expect("legacy index");
+
+        let index = TantivyBookIndex::create_or_open(dir.path()).expect("open legacy");
+        let chunk = sample_chunk(1, 3, ChunkKind::Section, "The theorem about triangles.");
+        let mut writer = index.writer(DEFAULT_TANTIVY_HEAP_BYTES).expect("writer");
+        writer.add_chunk(&chunk, &[]).expect("add chunk");
+        writer.commit().expect("commit");
+        index.reload().expect("reload");
+
+        assert_eq!(index.search_bm25("theorem", 10).expect("bm25").len(), 1);
+        // Without stemming, other word forms do not match.
+        assert!(index.search_bm25("theorems", 10).expect("bm25").is_empty());
+        let readonly = TantivyBookIndex::open_readonly(dir.path()).expect("readonly");
+        assert_eq!(
+            readonly.search_bm25("triangles", 10).expect("bm25").len(),
+            1
+        );
     }
 }
