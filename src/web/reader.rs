@@ -510,6 +510,24 @@ fn section_label(hit: &SearchHit) -> String {
     }
 }
 
+/// The line under a result's title: where in the article the passage is,
+/// without repeating the article title. `None` for the lead, whose place is
+/// the top of the article.
+fn section_path_line(hit: &SearchHit) -> Option<String> {
+    let path = if hit.breadcrumb.len() > 1 {
+        hit.breadcrumb[1..].join(" › ")
+    } else {
+        hit.section.clone()
+    };
+    if path.is_empty() || path == "Introduction" {
+        None
+    } else if path.starts_with("Infobox") {
+        Some(path)
+    } else {
+        Some(format!("§ {path}"))
+    }
+}
+
 fn render_search_hit(
     hit: &SearchHit,
     more: &[&SearchHit],
@@ -520,18 +538,15 @@ fn render_search_hit(
         .get(hit.book_slug.as_str())
         .copied()
         .unwrap_or(hit.book_slug.as_str());
-    let breadcrumb = if hit.breadcrumb.is_empty() {
-        format!("{} › {}", hit.title, hit.section)
-    } else {
-        hit.breadcrumb.join(" › ")
-    };
 
     html! {
         article class="result-item" {
             div class="result-header" {
                 div {
                     a href=(&hit.url) class="result-title" { (&hit.title) }
-                    p class="result-breadcrumb" { (breadcrumb) }
+                    @if let Some(path) = section_path_line(hit) {
+                        p class="result-breadcrumb" { (path) }
+                    }
                 }
                 span class="badge badge-neutral" { (book_label) }
             }
@@ -837,9 +852,26 @@ mod tests {
 
         assert!(html.contains("Keyword fallback active:"));
         assert!(html.contains("embedding server unreachable"));
-        assert!(html.contains("Airship › History › Metal-clad airships"));
+        assert!(html.contains("§ History › Metal-clad airships"));
+        assert!(!html.contains("Airship › History"));
         assert!(html.contains("/content/wikipedia_en/A/Airship#Metal-clad_airships"));
         assert!(html.contains("<mark>airship</mark>"));
+    }
+
+    #[test]
+    fn section_line_skips_the_article_title_and_the_lead() {
+        let mut hit = sample_hit();
+        assert_eq!(
+            section_path_line(&hit).as_deref(),
+            Some("§ History › Metal-clad airships")
+        );
+        hit.breadcrumb = vec!["Airship".to_string(), "Introduction".to_string()];
+        assert_eq!(section_path_line(&hit), None);
+        hit.breadcrumb = vec!["Airship".to_string(), "Infobox: Airship".to_string()];
+        assert_eq!(section_path_line(&hit).as_deref(), Some("Infobox: Airship"));
+        hit.breadcrumb.clear();
+        hit.section = "Design".to_string();
+        assert_eq!(section_path_line(&hit).as_deref(), Some("§ Design"));
     }
 
     fn highlighted(snippet: &str, query: &str) -> String {
