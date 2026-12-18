@@ -309,7 +309,7 @@ impl ZimArchive {
             }
         }
 
-        for ns in [b'C', b'A', b'I', b'-'] {
+        for ns in *b"CAI-" {
             if let Some(dir) = self.binary_search_entry(ns, path)? {
                 return Ok(Some(dir));
             }

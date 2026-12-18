@@ -2099,11 +2099,9 @@ fn render_job_status_badge(status: JobStatus) -> Html {
 }
 
 fn progress_percent(done: u64, total: u64) -> u64 {
-    if total == 0 {
-        0
-    } else {
-        ((done.saturating_mul(100)) / total).min(100)
-    }
+    done.saturating_mul(100)
+        .checked_div(total)
+        .map_or(0, |pct| pct.min(100))
 }
 
 fn format_duration_human(secs: u64) -> String {
